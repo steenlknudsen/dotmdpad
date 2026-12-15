@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+    <meta name="description" content="dotMDpad — a friendly Markdown viewer and editor">
+    <title>dotMDpad</title>
+
+    <!-- Trunk builds the Rust crate to WebAssembly and injects it here. -->
+    <link data-trunk rel="rust" data-bin="dotmdpad" data-wasm-opt="2" />
+
+    <style>
+        :root { color-scheme: light dark; }
+        html, body {
+            margin: 0;
+            height: 100%;
+            overflow: hidden;
+            background: #f8f8f8;
+            font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+        }
+        @media (prefers-color-scheme: dark) {
+            html, body { background: #1b1b1b; color: #ddd; }
+        }
+        canvas#dotmdpad_canvas {
+            display: block;
+            position: absolute;
+            inset: 0;
+            width: 100%;
+            height: 100%;
+        }
+        #loading {
+            position: absolute;
+            inset: 0;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            font-size: 18px;
+            opacity: 0.7;
+        }
+    </style>
+</head>
+<body>
+    <canvas id="dotmdpad_canvas"></canvas>
+    <div id="loading">Loading dotMDpad…</div>
+</body>
+</html>
