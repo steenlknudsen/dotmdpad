@@ -99,8 +99,7 @@ fn is_safe_link_url(url: &str) -> bool {
     if has_ascii_control(url) {
         return false;
     }
-    let u = url.trim();
-    if u.starts_with("//") || u.starts_with("\\\\") || is_windows_drive_path(u) {
+    if u.starts_with(['/', '\\']) || is_windows_drive_path(u) {
         return false;
     }
     match url_scheme(u) {
