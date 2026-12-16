@@ -621,6 +621,11 @@ fn is_list_block(block: &str) -> bool {
 fn list_item(node: NodeRef<'_, Node>, marker: &str, style: Style, depth: usize) -> String {
     let task = node
         .descendants()
+        .filter(|n| {
+            n.ancestors()
+                .find(|a| element(*a).is_some_and(|el| el.name() == "li"))
+                .is_some_and(|parent| parent.id() == node.id())
+        })
         .filter_map(element)
         .find(|el| el.name() == "input" && el.attr("type").is_some_and(|t| t.eq_ignore_ascii_case("checkbox")))
         .map(|el| el.attr("checked").is_some());
