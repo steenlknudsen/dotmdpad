@@ -87,9 +87,18 @@ impl History {
         self.root.join("save-backups")
     }
 
-    fn folder_for_key(&self, key: &str) -> PathBuf {
+    pub(crate) fn save_lock_path(&self, doc: &Path) -> PathBuf {
+        let key = strip_windows_verbatim(&canonical_preserving_missing(doc));
+        self.root.join("save-locks").join(format!("{:016x}.lock", Self::key_hash(&key)))
+    }
+
+    fn key_hash(key: &str) -> u64 {
         let key = if cfg!(windows) { key.to_lowercase() } else { key.to_owned() };
-        self.root.join(format!("{:016x}", fnv1a(&key)))
+        fnv1a(&key)
+    }
+
+    fn folder_for_key(&self, key: &str) -> PathBuf {
+        self.root.join(format!("{:016x}", Self::key_hash(key)))
     }
 
     /// The folder holding the versions of `doc`.

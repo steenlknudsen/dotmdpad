@@ -138,6 +138,7 @@ impl DotMdPadApp {
         let changed = self.settings.folder.as_ref() != Some(&path);
         if changed {
             self.folders.folder = None;
+            self.backlinks = Default::default();
         }
         self.settings.folder = Some(path);
         self.settings.show_folder = true;
@@ -150,6 +151,7 @@ impl DotMdPadApp {
     pub(super) fn close_folder(&mut self) {
         self.settings.folder = None;
         self.folders = FolderState::default();
+        self.backlinks = Default::default();
     }
 
     /// Show or hide the sidebar (asking for a folder if none is open).
@@ -194,6 +196,7 @@ impl DotMdPadApp {
             // Ignore a scan of a folder that was closed or replaced meanwhile.
             if self.settings.folder.as_ref() == Some(&folder.root) {
                 self.folders.folder = Some(folder);
+                self.backlinks = Default::default();
                 self.folders.go_to.iter_mut().for_each(|g| g.for_query = None);
             }
             if std::mem::take(&mut self.folders.rescan) {

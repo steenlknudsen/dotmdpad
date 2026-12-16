@@ -384,15 +384,16 @@ fn manual_save_checks_the_file_before_the_watcher_polls() {
 
 #[test]
 fn closed_note_link_update_skips_a_file_changed_since_it_was_read() {
-    let dir = test_dir("link-update-concurrent-edit");
-    let path = dir.join("a.md");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.md");
+    let history = crate::history::History::new(dir.path().join("history"));
     std::fs::write(&path, "[note](old.md)").unwrap();
     let (original, identity) = disk::read_document_file(&path).unwrap();
     std::fs::write(&path, "[note](newer.md)").unwrap();
 
     let mut doc = Document::from_bytes("a.md".into(), Some(path.clone()), &original);
     doc.text = "[note](new.md)".into();
-    let result = disk::write_file_if_unchanged(None, &path, &doc, &original, identity).unwrap();
+    let result = disk::write_file_if_unchanged(Some(&history), &path, &doc, &original, identity).unwrap();
     assert!(!result);
     assert_eq!(std::fs::read_to_string(path).unwrap(), "[note](newer.md)");
 }
@@ -1446,6 +1447,24 @@ fn links_view_and_following_links() {
     assert_eq!(h.app.doc.name, "plan.md");
     h.app.follow_link(&ctx, "gone.md");
     assert!(h.app.toast.as_ref().is_some_and(|t| t.error && t.text.contains("gone.md")));
+}
+
+#[test]
+fn links_view_refreshes_after_a_same_count_scan() {
+    let mut h = Harness::with_notes("links-rescan");
+    let plan = h.path("notes/plan.md");
+    std::fs::write(&plan, "First link: [Monday](meetings/monday.md).\n").unwrap();
+    h.open("notes/meetings/monday.md");
+    h.app.folders.view = folder::SidebarView::Links;
+    h.wait_for("the first backlink", |app| app.backlinks.result.iter().any(|b| b.text.starts_with("First")));
+
+    let files = h.folder_files();
+    std::fs::write(&plan, "Revised link: [Monday](meetings/monday.md).\n").unwrap();
+    h.app.scan_folder(&h.ctx);
+    h.wait_for("the revised backlink", |app| app.backlinks.result.iter().any(|b| b.text.starts_with("Revised")));
+    assert_eq!(h.folder_files(), files);
+    h.app.close_folder();
+    assert!(h.app.backlinks.result.is_empty());
 }
 
 #[test]

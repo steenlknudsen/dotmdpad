@@ -16,7 +16,7 @@
 //! * Small touches: `Note:`/`Warning:` labels, short `Label:` lines before lists, kept line
 //!   breaks in addresses/poems, and `----` separator lines.
 
-use std::sync::LazyLock;
+use std::{borrow::Cow, ops::Range, sync::LazyLock};
 
 use regex::Regex;
 
@@ -558,71 +558,77 @@ fn is_numeric(cell: &str) -> bool {
     !t.is_empty() && t.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | ',' | ' '))
 }
 
-fn table_rows(lines: &[String]) -> Option<Vec<Vec<String>>> {
-    if lines.len() < 2 {
-        return None;
-    }
-    let consistent = |rows: &Vec<Vec<String>>| {
-        let n = rows[0].len();
-        n >= 2 && rows.iter().all(|r| r.len() == n)
-    };
-    // Tab separated (spreadsheets). Lines that are all tab-indented are code, not a table.
-    if lines.iter().all(|l| l.contains('\t')) && !lines.iter().all(|l| indent_width(l) >= 4) {
-        let mut rows: Vec<Vec<String>> =
-            lines.iter().map(|l| l.split('\t').map(|c| c.trim().to_owned()).collect()).collect();
-        // A trailing tab on every row is a copy artifact; an empty last cell on some rows is data.
-        while rows.iter().all(|r| r.len() > 2 && r.last().is_some_and(String::is_empty)) {
-            rows.iter_mut().for_each(|r| {
-                r.pop();
-            });
+#[derive(Clone, Copy)]
+enum TableKind {
+    Tabs,
+    Pipes,
+    Spaces,
+}
+
+fn pipe_cells(line: &str) -> std::str::Split<'_, char> {
+    let text = line.trim();
+    let text = text.strip_prefix('|').unwrap_or(text);
+    text.strip_suffix('|').unwrap_or(text).split('|')
+}
+
+impl TableKind {
+    fn columns(self, line: &str) -> usize {
+        match self {
+            Self::Tabs => line.split('\t').count(),
+            Self::Pipes => {
+                let cells = pipe_cells(line);
+                let separator = cells.clone().all(|cell| {
+                    let cell = cell.trim();
+                    let mid = cell.strip_prefix(':').unwrap_or(cell);
+                    let mid = mid.strip_suffix(':').unwrap_or(mid);
+                    !mid.is_empty() && mid.chars().all(|c| c == '-')
+                });
+                if separator { 0 } else { cells.count() }
+            }
+            Self::Spaces => {
+                if indent_width(line) >= 4
+                    || line.trim_end().ends_with(['.', ';', '{', '}', ')'])
+                    || parse_item(line, false).is_some()
+                {
+                    return 0;
+                }
+                let columns = MULTI_SPACE.split(line.trim()).count();
+                if columns <= 12 { columns } else { 0 }
+            }
         }
-        if consistent(&rows) {
-            return Some(rows);
-        }
     }
-    // Pipe separated without a header separator row.
-    let is_pipe_separator = |l: &str| {
-        let t = l.trim();
-        let t = t.strip_prefix('|').unwrap_or(t);
-        let t = t.strip_suffix('|').unwrap_or(t);
-        let mut cells = t.split('|').peekable();
-        cells.peek().is_some()
-            && !t.trim().is_empty()
-            && cells.all(|c| {
-                let c = c.trim();
-                let mid = c.strip_prefix(':').unwrap_or(c);
-                let mid = mid.strip_suffix(':').unwrap_or(mid);
-                !mid.is_empty() && mid.chars().all(|x| x == '-')
-            })
-    };
-    if lines.iter().all(|l| l.trim().contains('|')) && !lines.iter().any(|l| is_pipe_separator(l)) {
-        let rows: Vec<Vec<String>> = lines
+
+    fn suffix_start(self, lines: &[String]) -> usize {
+        let columns = self.columns(lines.last().expect("nonempty block"));
+        if columns < 2 {
+            return lines.len();
+        }
+        lines.iter().rposition(|line| self.columns(line) != columns).map_or(0, |i| i + 1)
+    }
+
+    fn rows(self, lines: &[String]) -> Vec<Vec<String>> {
+        fn own_cells<'a>(cells: impl Iterator<Item = &'a str>) -> Vec<String> {
+            cells.map(|cell| cell.trim().to_owned()).collect()
+        }
+
+        let mut rows: Vec<Vec<String>> = lines
             .iter()
-            .map(|l| {
-                let t = l.trim();
-                let t = t.strip_prefix('|').unwrap_or(t);
-                let t = t.strip_suffix('|').unwrap_or(t);
-                t.split('|').map(|c| c.trim().to_owned()).collect()
+            .map(|line| match self {
+                Self::Tabs => own_cells(line.split('\t')),
+                Self::Pipes => own_cells(pipe_cells(line)),
+                Self::Spaces => MULTI_SPACE.split(line.trim()).map(str::to_owned).collect(),
             })
             .collect();
-        if consistent(&rows) {
-            return Some(rows);
+        if matches!(self, Self::Tabs) {
+            // A trailing tab on every row is a copy artifact; an empty last cell on some rows is data.
+            while rows[0].len() > 2 && rows.iter().all(|row| row.last().is_some_and(String::is_empty)) {
+                rows.iter_mut().for_each(|row| {
+                    row.pop();
+                });
+            }
         }
+        rows
     }
-    // Columns aligned with runs of spaces (at least 3 rows, no list markers, not code).
-    if lines.len() >= 3
-        && lines.iter().all(|l| indent_width(l) < 4 && parse_item(l, false).is_none())
-        && !lines.iter().any(|l| l.trim_end().ends_with(['.', ';', '{', '}', ')']))
-    {
-        let rows: Vec<Vec<String>> = lines
-            .iter()
-            .map(|l| MULTI_SPACE.split(l.trim()).map(str::to_owned).collect())
-            .collect();
-        if consistent(&rows) && rows[0].len() <= 12 {
-            return Some(rows);
-        }
-    }
-    None
 }
 
 fn render_table(rows: &[Vec<String>], report: &mut Report) -> String {
@@ -704,6 +710,54 @@ enum Block {
     Lines(Vec<String>),
 }
 
+struct BlockSuffixes {
+    tabs: Range<usize>,
+    pipes: Range<usize>,
+    spaces: Range<usize>,
+    all_pipes: usize,
+    indented: usize,
+    loose: usize,
+    trailing_tab: Option<usize>,
+    second_last_letter: Option<usize>,
+}
+
+impl BlockSuffixes {
+    fn new(lines: &[String]) -> Self {
+        let indented = lines.iter().rposition(|line| indent_width(line) < 4).map_or(0, |i| i + 1);
+        let two_rows = lines.len().saturating_sub(1);
+        // A table's rows must agree through the end of the block. Find the candidate
+        // suffixes once so each list/prose split can check them without rescanning.
+        Self {
+            tabs: TableKind::Tabs.suffix_start(lines)..two_rows.min(indented),
+            pipes: TableKind::Pipes.suffix_start(lines)..two_rows,
+            spaces: TableKind::Spaces.suffix_start(lines)..lines.len().saturating_sub(2),
+            all_pipes: lines.iter().rposition(|line| !line.contains('|')).map_or(0, |i| i + 1),
+            indented,
+            loose: lines.iter().rposition(|line| indent_width(line) < 2).map_or(0, |i| i + 1),
+            trailing_tab: lines.iter().rposition(|line| line.ends_with('\t')),
+            second_last_letter: lines
+                .iter()
+                .enumerate()
+                .rev()
+                .filter(|(_, line)| LETTER_ITEM.is_match(line.trim_start()))
+                .nth(1)
+                .map(|(i, _)| i),
+        }
+    }
+
+    fn table(&self, start: usize) -> Option<TableKind> {
+        if self.tabs.contains(&start) {
+            Some(TableKind::Tabs)
+        } else if self.pipes.contains(&start) {
+            Some(TableKind::Pipes)
+        } else if self.spaces.contains(&start) {
+            Some(TableKind::Spaces)
+        } else {
+            None
+        }
+    }
+}
+
 fn split_blocks(lines: &[String]) -> Vec<Block> {
     let mut blocks = Vec::new();
     let mut current: Vec<String> = Vec::new();
@@ -777,44 +831,61 @@ impl Formatter {
         self.push(Kind::Paragraph, text_lines.join("\n"));
     }
 
-    fn block(&mut self, mut lines: &[String], index: usize, next: Option<&Block>) {
-        // Trailing tabs only matter as empty table cells.
-        if lines.iter().any(|l| l.ends_with('\t'))
-            && table_rows(lines).is_none()
-            && (lines.len() < 3 || table_rows(&lines[1..]).is_none())
-        {
-            let trimmed: Vec<String> = lines.iter().map(|l| l.trim_end_matches('\t').trim_end().to_owned()).collect();
-            return self.block(&trimmed, index, next);
-        }
-
-        while indent_width(&lines[0]) < 4
-            && lines[0].trim_start().starts_with('#')
-            && lines[0].trim_start().trim_start_matches('#').starts_with(' ')
-        {
-            let heading = inline(&lines[0], &mut self.report);
-            self.push(Kind::Heading, heading);
-            let Some(rest) = lines.get(1..) else { return };
-            if rest.is_empty() {
-                return;
+    fn block(&mut self, lines: &[String], mut index: usize, next: Option<&Block>) {
+        let mut lines = Cow::Borrowed(lines);
+        let mut suffixes = BlockSuffixes::new(&lines);
+        let mut start = 0;
+        while start < lines.len() {
+            // Trailing tabs only matter as empty table cells.
+            if suffixes.trailing_tab.is_some_and(|last| last >= start)
+                && suffixes.table(start).is_none()
+                && suffixes.table(start + 1).is_none()
+            {
+                lines = Cow::Owned(lines[start..].iter().map(|l| l.trim_end().to_owned()).collect());
+                suffixes = BlockSuffixes::new(&lines);
+                start = 0;
             }
-            lines = rest;
-        }
 
-        let original = lines.join("\n");
+            while let Some(line) = lines.get(start)
+                && indent_width(line) < 4
+                && line.trim_start().starts_with('#')
+                && line.trim_start().trim_start_matches('#').starts_with(' ')
+            {
+                let heading = inline(line, &mut self.report);
+                self.push(Kind::Heading, heading);
+                start += 1;
+            }
+            if start == lines.len() {
+                break;
+            }
+            start += self.block_prefix(&lines[start..], index, next, &suffixes, start);
+            index += 1;
+        }
+    }
+
+    fn block_prefix(
+        &mut self,
+        lines: &[String],
+        index: usize,
+        next: Option<&Block>,
+        suffixes: &BlockSuffixes,
+        start: usize,
+    ) -> usize {
         let first_trim = lines[0].trim_start();
         let unindented = indent_width(&lines[0]) < 4;
+        let table_kind = suffixes.table(start);
 
         // Already Markdown: quotes, HTML, pipe tables with a separator row.
         if unindented && first_trim.starts_with('>') {
             let quoted = lines.iter().map(|l| inline(l, &mut self.report)).collect::<Vec<_>>().join("\n");
             self.push(Kind::Other, quoted);
-            return;
+            return lines.len();
         }
         if (unindented && first_trim.starts_with('<'))
-            || (lines.len() >= 2 && lines.iter().all(|l| l.contains('|')) && table_rows(lines).is_none())
+            || (lines.len() >= 2 && start >= suffixes.all_pipes && table_kind.is_none())
         {
-            self.push(Kind::Other, original);
-            return;
+            self.push(Kind::Other, lines.join("\n"));
+            return lines.len();
         }
 
         // Separator lines.
@@ -823,7 +894,7 @@ impl Formatter {
                 self.report.other += 1;
             }
             self.push(Kind::Other, "---".to_owned());
-            return;
+            return lines.len();
         }
 
         // Underlined (setext) titles.
@@ -835,19 +906,19 @@ impl Formatter {
                 self.has_title |= level == 1;
                 let text = inline(lines[0].trim(), &mut self.report);
                 self.push(Kind::Heading, format!("{} {text}", "#".repeat(level)));
-                return;
+                return lines.len();
             }
         }
 
         // Tables.
-        if let Some(rows) = table_rows(lines) {
+        if let Some(kind) = table_kind {
             self.report.tables += 1;
-            let table = render_table(&rows, &mut self.report);
+            let table = render_table(&kind.rows(lines), &mut self.report);
             self.push(Kind::Other, table);
-            return;
+            return lines.len();
         }
         // A title or intro line directly above a table: "Numbers\nRegion\tRevenue\n…".
-        if lines.len() >= 3 && table_rows(&lines[1..]).is_some() {
+        if suffixes.table(start + 1).is_some() {
             match heading_for(&lines[0], index == 0 && !self.has_title) {
                 Some((level, text)) => {
                     self.report.headings += 1;
@@ -857,14 +928,13 @@ impl Formatter {
                 }
                 None => self.paragraph(&lines[..1]),
             }
-            self.block(&lines[1..], index + 1, next);
-            return;
+            return 1;
         }
 
+        let letters = suffixes.second_last_letter.is_some_and(|last| last >= start);
         // Indented blocks right after a list belong to its last item (a "loose" list):
         // keep them indented so they stay inside the list.
-        if self.last_kind() == Some(Kind::List) && lines.iter().all(|l| indent_width(l) >= 2) {
-            let letters = lines.iter().filter(|l| LETTER_ITEM.is_match(l.trim_start())).count() >= 2;
+        if self.last_kind() == Some(Kind::List) && start >= suffixes.loose {
             let text = if lines.iter().any(|l| parse_item(l, letters).is_some()) {
                 let pad = " ".repeat(lines.iter().map(|l| indent_width(l)).min().unwrap_or(2));
                 let (list, _) = format_list(lines, letters, &mut self.report);
@@ -872,16 +942,18 @@ impl Formatter {
             } else {
                 lines.iter().map(|l| inline(l, &mut self.report)).collect::<Vec<_>>().join("\n")
             };
-            if text != original {
+            if !text.split('\n').eq(lines.iter().map(String::as_str)) {
                 self.report.lists += 1;
             }
             self.push(Kind::List, text);
-            return;
+            return lines.len();
         }
 
         // Indented code (but not the continuation of a list).
-        let indented = lines.iter().all(|l| indent_width(l) >= 4);
-        if indented && self.last_kind() != Some(Kind::List) && !lines.iter().any(|l| parse_item(l, false).is_some()) {
+        if start >= suffixes.indented
+            && self.last_kind() != Some(Kind::List)
+            && !lines.iter().any(|l| parse_item(l, false).is_some())
+        {
             let strip = lines.iter().map(|l| indent_width(l)).min().unwrap_or(0);
             let body: Vec<String> = lines
                 .iter()
@@ -901,7 +973,7 @@ impl Formatter {
                 .collect();
             self.report.code_blocks += 1;
             self.push(Kind::Other, format!("```\n{}\n```", body.join("\n")));
-            return;
+            return lines.len();
         }
 
         // Single-line titles (a heading needs something after it).
@@ -921,12 +993,11 @@ impl Formatter {
                 self.has_title |= level == 1;
                 let text = inline(&text, &mut self.report);
                 self.push(Kind::Heading, format!("{} {text}", "#".repeat(level)));
-                return;
+                return lines.len();
             }
         }
 
         // Lists (possibly introduced by a paragraph or label line).
-        let letters = lines.iter().filter(|l| LETTER_ITEM.is_match(l.trim_start())).count() >= 2;
         if let Some(first_item) = lines.iter().position(|l| parse_item(l, letters).is_some()) {
             // A lone "1. Something" line is handled as a list only if it's followed by more items.
             let intro = &lines[..first_item];
@@ -956,10 +1027,7 @@ impl Formatter {
                 self.report.lists += 1;
             }
             self.push(Kind::List, list);
-            if consumed < rest.len() {
-                self.block(&rest[consumed..], index + 1, next);
-            }
-            return;
+            return first_item + consumed;
         }
 
         // A title line directly followed by its paragraph.
@@ -979,11 +1047,12 @@ impl Formatter {
                 let text = inline(&text, &mut self.report);
                 self.push(Kind::Heading, format!("{} {text}", "#".repeat(level)));
                 self.paragraph(&lines[1..]);
-                return;
+                return lines.len();
             }
         }
 
         self.paragraph(lines);
+        lines.len()
     }
 }
 

@@ -190,7 +190,7 @@ fn inline_runs(node: NodeRef<'_, Node>, style: Style, depth: usize, runs: &mut V
             for child in node.children() {
                 inline_runs(child, Style::default(), depth + 1, &mut inner);
             }
-            let text = render_runs(&inner).replace(BREAK, " ");
+            let text = render_runs(&inner, true);
             let text = text.trim();
             if text.is_empty() {
                 return;
@@ -256,7 +256,11 @@ fn image(el: &Element) -> Option<String> {
 fn code_span(text: &str) -> String {
     let longest = text.split(|c| c != '`').map(str::len).max().unwrap_or(0);
     let fence = "`".repeat(longest + 1);
-    let pad = if text.starts_with('`') || text.ends_with('`') { " " } else { "" };
+    let pad = if text.starts_with('`') || text.ends_with('`') || (text.starts_with(' ') && text.ends_with(' ')) {
+        " "
+    } else {
+        ""
+    };
     format!("{fence}{pad}{text}{pad}{fence}")
 }
 
@@ -306,19 +310,39 @@ fn escape_text(text: &str) -> String {
 }
 
 /// Render runs, merging neighbours with the same style so there are no `**a****b**`.
-fn render_runs(runs: &[Run]) -> String {
+fn render_runs(runs: &[Run], flatten_breaks: bool) -> String {
     let mut out = String::new();
     let mut i = 0;
+    let mut after_space = true;
     while i < runs.len() {
         let style = runs[i].style;
         let mut core = String::new();
         while i < runs.len() && runs[i].style == style {
             let run = &runs[i];
-            if run.markdown {
-                core.push_str(&run.text);
+            let plain = if !run.markdown {
+                Some(run.text.as_str())
+            } else if flatten_breaks && run.text == BREAK {
+                Some(" ")
             } else {
-                let spaced: String = run.text.chars().map(|c| if c.is_whitespace() { ' ' } else { c }).collect();
+                None
+            };
+            if let Some(text) = plain {
+                let mut spaced = String::with_capacity(text.len());
+                for c in text.chars() {
+                    if c.is_whitespace() {
+                        if !after_space {
+                            spaced.push(' ');
+                        }
+                        after_space = true;
+                    } else {
+                        spaced.push(c);
+                        after_space = false;
+                    }
+                }
                 core.push_str(&escape_text(&spaced));
+            } else {
+                core.push_str(&run.text);
+                after_space = run.text == BREAK;
             }
             i += 1;
         }
@@ -348,17 +372,11 @@ fn emphasize(core: &str, style: Style) -> String {
     format!("{lead}{open}{inner}{close}{trail}")
 }
 
-/// Finish a paragraph: collapse spaces, turn breaks into Markdown hard breaks, and escape
+/// Finish a paragraph: turn breaks into Markdown hard breaks and escape
 /// line starts that would read as headings, quotes or list items.
 fn paragraph(runs: &[Run]) -> String {
-    let text = render_runs(runs);
-    let mut collapsed = String::with_capacity(text.len());
-    for c in text.chars() {
-        if !(c == ' ' && (collapsed.ends_with(' ') || collapsed.is_empty())) {
-            collapsed.push(c);
-        }
-    }
-    let lines: Vec<String> = collapsed
+    let text = render_runs(runs, false);
+    let lines: Vec<String> = text
         .split(BREAK)
         .map(|l| escape_line_start(l.trim()))
         .collect();
@@ -742,6 +760,15 @@ mod tests {
     #[test]
     fn whitespace_is_collapsed() {
         assert_eq!(md("<p>  lots   of\n   space&nbsp;here  </p>"), "lots of space here");
+        assert_eq!(md("<p>  one  <b>  two  </b>  three <br>  <i> four </i>  </p>"), "one **two** three\\\n*four*");
+    }
+
+    #[test]
+    fn inline_markdown_preserves_code_and_destination_spaces() {
+        assert_eq!(
+            md(r#"<p>Use  <code>  a  b  </code>  or  <a href="two  spaces.md">read <br>  this  <code>x  y</code></a>.</p>"#),
+            "Use `   a  b   ` or [read this `x  y`](<two  spaces.md>)."
+        );
     }
 
     #[test]

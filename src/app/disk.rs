@@ -92,6 +92,24 @@ fn lock_for_update(file: &File) -> std::io::Result<()> {
     }
 }
 
+fn lock_save_path(history: Option<&History>, path: &Path) -> std::io::Result<File> {
+    let default_history;
+    let history = if let Some(history) = history {
+        history
+    } else {
+        let dir = eframe::storage_dir("dotmdpad")
+            .ok_or_else(|| std::io::Error::other("no directory available for save locks"))?;
+        default_history = History::new(dir.join("history"));
+        &default_history
+    };
+    let lock_path = history.save_lock_path(path);
+    std::fs::create_dir_all(lock_path.parent().expect("save lock has a parent directory"))?;
+    // Keep the lock file: removing it could let two writers lock different files for the same path.
+    let lock = std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(lock_path)?;
+    lock_for_update(&lock)?;
+    Ok(lock)
+}
+
 struct PendingWrite {
     path: PathBuf,
     identity: Option<FileIdentity>,
@@ -440,6 +458,7 @@ fn repaint_in(ctx: &egui::Context, seconds: f64) {
 
 /// Write `doc` to `path`, keeping a version in the history.
 pub fn write_file(history: Option<&History>, path: &Path, doc: &Document) -> Result<(), String> {
+    let _path_lock = lock_save_path(history, path).map_err(|e| format!("Could not save {}: {e}", path.display()))?;
     // What the file held before, in case it is the first version the history sees.
     let before = history.and_then(|_| std::fs::read(path).ok()).map(|b| Document::from_bytes(String::new(), None, &b).text);
     atomic_write_file(history, path, &doc.contents_for_saving())
@@ -455,6 +474,7 @@ pub(super) fn write_file_if_unchanged(
     expected: &[u8],
     expected_identity: Option<FileIdentity>,
 ) -> Result<bool, String> {
+    let _path_lock = lock_save_path(history, path).map_err(|e| format!("Could not update {}: {e}", path.display()))?;
     let mut file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -669,6 +689,7 @@ impl DocDisk {
             self.conflict_deferred = false;
             return Ok(false);
         }
+        let _path_lock = lock_save_path(history, path)?;
         let mut file = match std::fs::OpenOptions::new().read(true).write(true).open(path) {
             Ok(file) => file,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -1504,13 +1525,14 @@ mod tests {
     fn checked_writes_do_not_write_while_another_writer_holds_the_lock() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a.md");
+        let history = History::new(dir.path().join("history"));
         let original = b"original";
         std::fs::write(&path, original).unwrap();
         let mut holder = std::fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
         holder.lock().unwrap();
 
         let link_update = Document::from_bytes("a.md".into(), Some(path.clone()), b"[note](new.md)");
-        assert!(write_file_if_unchanged(None, &path, &link_update, original, file_identity(&holder).ok()).is_err());
+        assert!(write_file_if_unchanged(Some(&history), &path, &link_update, original, file_identity(&holder).ok()).is_err());
         holder.rewind().unwrap();
         let mut current = Vec::new();
         holder.read_to_end(&mut current).unwrap();
@@ -1520,11 +1542,42 @@ mod tests {
         disk.remember(Some(&path));
         let mut doc = Document::from_bytes("a.md".into(), Some(path.clone()), original);
         doc.text = "edited".into();
-        assert!(disk.save_checked(&path, &doc, None, false).is_err());
+        assert!(disk.save_checked(&path, &doc, Some(&history), false).is_err());
         holder.rewind().unwrap();
         current.clear();
         holder.read_to_end(&mut current).unwrap();
         assert_eq!(current, original);
+    }
+
+    #[test]
+    fn save_path_lock_survives_replacement_and_blocks_all_save_entry_points() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.md");
+        let data = dir.path().join("history");
+        let history = History::new(data.clone());
+        let other_history = History::new(data);
+        let lock = lock_save_path(Some(&history), &path).unwrap();
+        std::fs::write(&path, "original").unwrap();
+        let first = identity_of(&path);
+        let pending = write_temporary(&path, "updated", None).unwrap();
+        replace_file(&pending.path, &path).unwrap();
+        let identity = identity_of(&path);
+        assert_ne!(identity, first);
+
+        let mut disk = DocDisk::default();
+        disk.remember(Some(&path));
+        let mut doc = Document::from_bytes("a.md".into(), Some(path.clone()), b"updated");
+        doc.text = "edited".into();
+        let err = disk.save_checked(&path, &doc, Some(&other_history), false).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+        assert!(write_file_if_unchanged(Some(&other_history), &path, &doc, b"updated", identity).is_err());
+        assert!(write_file(Some(&other_history), &path, &doc).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"updated");
+
+        drop(lock);
+        assert!(disk.save_checked(&path, &doc, Some(&other_history), false).unwrap());
+        assert!(!write_file_if_unchanged(Some(&history), &path, &doc, b"updated", identity).unwrap());
+        assert_eq!(std::fs::read(&path).unwrap(), b"edited");
     }
 
     #[test]
@@ -1612,7 +1665,8 @@ mod tests {
         let mut doc = Document::from_bytes("link.md".into(), Some(link.clone()), b"original");
         doc.text = "updated".into();
 
-        assert!(disk.save_checked(&link, &doc, None, false).unwrap());
+        let history = History::new(dir.path().join("history"));
+        assert!(disk.save_checked(&link, &doc, Some(&history), false).unwrap());
         assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
         assert_eq!(std::fs::read_to_string(target).unwrap(), "updated");
         assert_eq!(std::fs::metadata(link).unwrap().permissions().mode() & 0o777, 0o640);
@@ -1682,6 +1736,7 @@ mod tests {
     fn autosave_does_not_follow_the_path_to_a_replacement_file() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a.md");
+        let history = History::new(dir.path().join("history"));
         std::fs::write(&path, "original").unwrap();
         let mut tab = Tab::new(1);
         tab.doc = Document::from_bytes("a.md".into(), Some(path.clone()), b"original");
@@ -1691,7 +1746,7 @@ mod tests {
 
         std::fs::remove_file(&path).unwrap();
         std::fs::write(&path, "replacement").unwrap();
-        assert!(matches!(autosave(&mut tab, 10.0, false, None), Ok(None)));
+        assert!(matches!(autosave(&mut tab, 10.0, false, Some(&history)), Ok(None)));
         assert_eq!(std::fs::read_to_string(path).unwrap(), "replacement");
         assert_eq!(tab.disk.conflict.as_ref().unwrap().text, "replacement");
     }
@@ -1700,6 +1755,7 @@ mod tests {
     fn autosave_does_not_overwrite_an_external_newline_style_change() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a.md");
+        let history = History::new(dir.path().join("history"));
         std::fs::write(&path, b"first\r\nsecond\nthird\r\n").unwrap();
         let mut tab = Tab::new(1);
         tab.doc = Document::from_bytes("a.md".into(), Some(path.clone()), b"first\r\nsecond\nthird\r\n");
@@ -1708,7 +1764,7 @@ mod tests {
         tab.doc.mark_changed();
 
         std::fs::write(&path, b"first\nsecond\r\nthird\r\n").unwrap();
-        assert!(matches!(autosave(&mut tab, 10.0, false, None), Ok(None)));
+        assert!(matches!(autosave(&mut tab, 10.0, false, Some(&history)), Ok(None)));
 
         assert_eq!(std::fs::read(&path).unwrap(), b"first\nsecond\r\nthird\r\n");
         assert!(tab.disk.conflict.as_ref().unwrap().crlf);
@@ -1718,6 +1774,7 @@ mod tests {
     fn autosave_detects_mixed_newline_changes_even_when_file_size_is_unchanged() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a.md");
+        let history = History::new(dir.path().join("history"));
         std::fs::write(&path, b"first\r\nsecond\nthird\r\n").unwrap();
         let mut tab = Tab::new(1);
         tab.doc = Document::from_bytes("a.md".into(), Some(path.clone()), b"first\r\nsecond\nthird\r\n");
@@ -1726,7 +1783,7 @@ mod tests {
         tab.doc.mark_changed();
 
         std::fs::write(&path, b"first\nsecond\r\nthird\r\n").unwrap();
-        assert!(matches!(autosave(&mut tab, 10.0, false, None), Ok(None)));
+        assert!(matches!(autosave(&mut tab, 10.0, false, Some(&history)), Ok(None)));
 
         assert_eq!(std::fs::read(&path).unwrap(), b"first\nsecond\r\nthird\r\n");
         assert!(tab.disk.conflict.as_ref().unwrap().crlf);
@@ -1772,7 +1829,9 @@ mod tests {
 
     #[test]
     fn unreadable_change_does_not_authorize_autosave() {
-        let path = std::env::temp_dir().join(format!("dotmdpad-watch-unreadable-{}", std::process::id()));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("note.md");
+        let history = History::new(dir.path().join("history"));
         std::fs::create_dir(&path).unwrap();
         let mut tab = Tab::new(1);
         tab.doc = Document::from_file("note.md".into(), Some(path.clone()), "old".into());
@@ -1783,7 +1842,7 @@ mod tests {
 
         assert!(matches!(watch(&mut tab, None), Watched::Nothing));
         assert_eq!(tab.disk.stamp, before);
-        assert!(autosave(&mut tab, 10.0, false, None).is_err());
+        assert!(autosave(&mut tab, 10.0, false, Some(&history)).is_err());
 
         std::fs::remove_dir(&path).unwrap();
         std::fs::write(&path, "outside edit").unwrap();
@@ -1796,13 +1855,14 @@ mod tests {
     fn write_file_over_readonly_leaves_no_temp_files() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("readonly.md");
+        let history = History::new(dir.path().join("history"));
         std::fs::write(&path, "original").unwrap();
         let mut perms = std::fs::metadata(&path).unwrap().permissions();
         perms.set_readonly(true);
         std::fs::set_permissions(&path, perms.clone()).unwrap();
 
         let doc = Document::from_file("readonly.md".into(), Some(path.clone()), "updated".into());
-        assert!(write_file(None, &path, &doc).is_err());
+        assert!(write_file(Some(&history), &path, &doc).is_err());
 
         #[cfg(windows)]
         #[allow(clippy::permissions_set_readonly_false)]

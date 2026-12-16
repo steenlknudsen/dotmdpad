@@ -425,6 +425,17 @@ fn list_intro_lines() {
 }
 
 #[test]
+fn large_paste_with_alternating_lists_and_prose() {
+    let pairs = 20_000;
+    let pasted = "• item\nThis is prose.\n".repeat(pairs);
+    let (formatted, report) = format_paste("", &pasted).unwrap();
+    let mut expected = "- item\n\nThis is prose.\n\n".repeat(pairs);
+    expected.pop();
+    assert_eq!(formatted, expected);
+    assert_eq!(report.lists, pairs);
+}
+
+#[test]
 fn links_inside_list_items() {
     assert_eq!(fmt("• docs: https://docs.example\n• mail ann@example.org"), "- docs: <https://docs.example>\n- mail <ann@example.org>");
 }
@@ -502,6 +513,14 @@ fn intro_sentence_above_a_table_is_a_paragraph() {
     assert_eq!(
         fmt("Here are the numbers.\nRegion\tRevenue\nNordics\t1,200"),
         "Here are the numbers.\n\n| Region | Revenue |\n| --- | ---: |\n| Nordics | 1,200 |"
+    );
+}
+
+#[test]
+fn table_after_a_list_and_prose() {
+    assert_eq!(
+        fmt("• item\nHere are the numbers.\nRegion\tRevenue\nNordics\t2"),
+        "- item\n\nHere are the numbers.\n\n| Region | Revenue |\n| --- | ---: |\n| Nordics | 2 |"
     );
 }
 

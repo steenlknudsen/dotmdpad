@@ -482,8 +482,8 @@ pub(super) struct Backlink {
 /// The notes that link to a note, worked out on a background thread.
 #[derive(Default)]
 pub(super) struct Backlinks {
-    /// (note, number of files, open notes' revisions) the result is for.
-    key: Option<(PathBuf, usize, u64)>,
+    /// (note, open notes' revisions) the result is for. Accepting a folder scan resets this cache.
+    key: Option<(PathBuf, u64)>,
     running: Option<std::sync::mpsc::Receiver<Vec<Backlink>>>,
     pub result: Vec<Backlink>,
 }
@@ -529,7 +529,7 @@ impl DotMdPadApp {
             return;
         };
         let revisions = self.tab_docs().map(|d| d.revision).sum();
-        let key = (target.clone(), folder.files.len(), revisions);
+        let key = (target.clone(), revisions);
         if self.backlinks.key.as_ref() == Some(&key) || self.backlinks.running.is_some() {
             return;
         }
