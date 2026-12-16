@@ -194,6 +194,14 @@ fn find_closing(s: &str, from: usize, delim: &str) -> Option<usize> {
     s.get(from..)?.find(delim).map(|i| from + i)
 }
 
+fn next_delimiter(bytes: &[u8], from: usize, delimiter: u8, cached: &mut usize) -> Option<usize> {
+    // Searches advance monotonically; a failed search stays cached at the end of the line.
+    if *cached < from {
+        *cached = bytes[from..].iter().position(|&b| b == delimiter).map_or(bytes.len(), |i| from + i);
+    }
+    (*cached < bytes.len()).then_some(*cached)
+}
+
 /// Highlight inline constructs inside `range` of `text`.
 fn inline(b: &mut Builder<'_>, text: &str, range: Range<usize>, base: &TextFormat, table: bool) {
     let s = &text[range.clone()];
@@ -202,6 +210,7 @@ fn inline(b: &mut Builder<'_>, text: &str, range: Range<usize>, base: &TextForma
     let pal = *b.pal;
     let mut plain_start = 0;
     let mut i = 0;
+    let (mut bracket, mut paren) = (0, 0);
 
     let flush = |b: &mut Builder<'_>, from: usize, to: usize| {
         b.push(off + from..off + to, base.clone());
@@ -239,19 +248,19 @@ fn inline(b: &mut Builder<'_>, text: &str, range: Range<usize>, base: &TextForma
                     i += 1;
                     continue;
                 }
-                let Some(close) = find_closing(s, open + 1, "]") else {
+                let Some(close) = next_delimiter(bytes, open + 1, b']', &mut bracket) else {
                     i += 1;
                     continue;
                 };
                 if bytes.get(close + 1) == Some(&b'(')
-                    && let Some(paren) = find_closing(s, close + 2, ")")
+                    && let Some(end) = next_delimiter(bytes, close + 2, b')', &mut paren)
                 {
                     flush(b, plain_start, i);
                     let mut label = base.clone();
                     label.color = pal.link;
                     b.push(off + i..off + close + 1, label);
-                    b.push_color(off + close + 1..off + paren + 1, pal.url);
-                    i = paren + 1;
+                    b.push_color(off + close + 1..off + end + 1, pal.url);
+                    i = end + 1;
                     plain_start = i;
                 } else {
                     i = close + 1;
@@ -483,6 +492,16 @@ mod tests {
             let job = highlight(s, FontId::monospace(14.0), &Palette::new(true), &[], None);
             assert!(covered(&job) || s.is_empty(), "not covered: {s:?}");
         }
+    }
+
+    #[test]
+    fn unmatched_link_delimiters_do_not_hide_surrounding_formatting() {
+        let text = format!("[valid](url) {} {} *em*\n", "[label](".repeat(32_768), "[".repeat(32_768));
+        let pal = Palette::new(true);
+        let job = highlight(&text, FontId::monospace(14.0), &pal, &[], None);
+        assert!(covered(&job));
+        assert!(job.sections.iter().any(|s| s.format.color == pal.url));
+        assert!(job.sections.iter().any(|s| s.format.italics));
     }
 
     #[test]

@@ -124,6 +124,54 @@ impl Harness {
 }
 
 // ---------------------------------------------------------------------------
+// Preview images
+// ---------------------------------------------------------------------------
+
+#[test]
+fn preview_loads_svg_images_over_http() {
+    use std::io::{BufRead as _, BufReader, Write as _};
+    use std::net::TcpListener;
+    use std::time::{Duration, Instant};
+
+    let h = Harness::new("remote-svg-preview", false);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let uri = format!("http://{}/image.svg", listener.local_addr().unwrap());
+    let load = || h.ctx.try_load_image(&uri, egui::load::SizeHint::default());
+    assert!(matches!(load().unwrap(), egui::load::ImagePoll::Pending { .. }));
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut socket = loop {
+        match listener.accept() {
+            Ok((socket, _)) => break socket,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => panic!("No image request was received: {e}"),
+        }
+    };
+    socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    for line in BufReader::new(&socket).lines() {
+        if line.unwrap().is_empty() {
+            break;
+        }
+    }
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="3"><rect width="4" height="3"/></svg>"#;
+    write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: image/svg+xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{svg}", svg.len()).unwrap();
+    drop(socket);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let egui::load::ImagePoll::Ready { image } = load().unwrap() {
+            assert_eq!(image.size, [4, 3]);
+            break;
+        }
+        assert!(Instant::now() < deadline, "the preview image did not finish loading");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Window chrome
 // ---------------------------------------------------------------------------
 
@@ -1280,6 +1328,27 @@ fn two_documents_side_by_side() {
     h.app.request(&ctx, Action::CloseTab);
     h.step(0.1);
     assert_eq!(h.pair(), None);
+}
+
+#[test]
+fn editor_link_from_inactive_pane_opens_relative_to_that_pane() {
+    let mut h = Harness::new("pair-link", false);
+    std::fs::create_dir(h.path("sub")).unwrap();
+    h.write("sub/source.md", "[Follow](target.md)");
+    h.write("sub/target.md", "linked note");
+    h.write("other.md", "other note");
+    h.open("sub/source.md");
+    h.open("other.md");
+    let ctx = h.ctx.clone();
+    h.app.run_tab_command(&ctx, tabs::TabCommand::Beside(0));
+    h.activate(1);
+    let source = h.app.tabs[0].uid;
+
+    h.app.with_tab(source, |app| app.queue_editor_link("target.md".into()));
+    assert_eq!(h.active_name(), "other.md");
+    h.step(0.1);
+    assert_eq!(h.active_name(), "target.md");
+    assert_eq!(h.app.doc.text, "linked note");
 }
 
 #[test]

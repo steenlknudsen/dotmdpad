@@ -10,7 +10,7 @@ license = "MIT OR Apache-2.0"
 eframe = { version = "0.37", features = ["persistence"] }
 # Bundle the icon/emoji fonts so toolbar icons look the same on every platform (incl. web).
 egui = { version = "0.37", features = ["monochrome_emoji_fonts"] }
-egui_extras = { version = "0.37", features = ["image", "file"] }
+egui_extras = { version = "0.37", features = ["image", "file", "http", "svg"] }
 egui_commonmark = { version = "0.26", features = ["better_syntax_highlighting"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
@@ -42,6 +42,7 @@ spellbook = "0.4"
 sys-locale = "0.3"
 # More spelling languages: read dictionaries that aren't UTF-8…
 encoding_rs = "0.8"
+tempfile = "3"
 
 # …and download them, using the system's certificates and proxy (which matters on company
 # networks): Windows' own TLS on Windows (small), Rustls elsewhere (no OpenSSL needed on Linux).

@@ -164,14 +164,28 @@ impl DotMdPadApp {
         let Some(link) = links::links(&self.doc.text).into_iter().find(|l| l.whole.contains(&byte)) else { return };
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         if out.response.clicked() {
-            let ctx = ui.ctx().clone();
-            self.follow_link(&ctx, &link.dest);
+            self.queue_editor_link(link.dest);
+        }
+    }
+
+    pub(super) fn queue_editor_link(&mut self, dest: String) {
+        self.pending_editor_link = Some((self.doc_dir(), dest));
+    }
+
+    pub(super) fn open_editor_link(&mut self, ctx: &egui::Context) {
+        // Opening a note can switch tabs, so wait until paired panes have restored their state.
+        if let Some((dir, dest)) = self.pending_editor_link.take() {
+            self.follow_link_from(ctx, dir.as_deref(), &dest);
         }
     }
 
     /// Open what a link in this note points to: safe web/mail links in the browser, notes in a
     /// tab, and non-executable local files after confirmation.
     pub(super) fn follow_link(&mut self, ctx: &egui::Context, dest: &str) {
+        self.follow_link_from(ctx, self.doc_dir().as_deref(), dest);
+    }
+
+    fn follow_link_from(&mut self, ctx: &egui::Context, dir: Option<&Path>, dest: &str) {
         let trimmed = dest.trim();
         if trimmed.starts_with("//") || trimmed.starts_with("\\\\") {
             self.notify_error(ctx, "Network share links cannot be opened from a document");
@@ -185,8 +199,7 @@ impl DotMdPadApp {
             }
             return;
         }
-        let Some(dir) = self.doc_dir() else { return };
-        let Some(target) = links::resolve(&dir, trimmed) else { return };
+        let Some(target) = dir.and_then(|dir| links::resolve(dir, trimmed)) else { return };
         self.open_link_target(ctx, target);
     }
 

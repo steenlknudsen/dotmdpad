@@ -344,6 +344,8 @@ pub struct DotMdPadApp {
     /// A non-document local file waiting for user confirmation before opening externally.
     #[cfg(not(target_arch = "wasm32"))]
     pending_open_file: Option<std::path::PathBuf>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pending_editor_link: Option<(Option<std::path::PathBuf>, String)>,
     /// Files received from another instance while a modal dialog was open.
     #[cfg(not(target_arch = "wasm32"))]
     deferred_open_files: Vec<std::path::PathBuf>,
@@ -554,6 +556,8 @@ impl DotMdPadApp {
             backlinks: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             pending_open_file: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            pending_editor_link: None,
             #[cfg(not(target_arch = "wasm32"))]
             deferred_open_files: Vec::new(),
             tx,
@@ -3073,6 +3077,8 @@ impl eframe::App for DotMdPadApp {
             }
             self.content(ui);
         });
+        #[cfg(not(target_arch = "wasm32"))]
+        self.open_editor_link(&ctx);
 
         // Hint while dragging a file over the window.
         if ctx.input(|i| !i.raw.hovered_files.is_empty()) {

@@ -318,6 +318,7 @@ fn can_fallback_in_place(error: &std::io::Error) -> bool {
 }
 
 fn write_existing_in_place_if_unchanged(
+    history: Option<&History>,
     path: &Path,
     expected: &[u8],
     expected_identity: Option<FileIdentity>,
@@ -332,33 +333,88 @@ fn write_existing_in_place_if_unchanged(
     if current != expected || identity != expected_identity {
         return Ok(false);
     }
-    write_open_file(&mut file, contents)?;
-    drop(file);
-    let (written, identity) = match read_document_file(path) {
-        Ok(current) => current,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(e),
-    };
-    Ok(written == contents.as_bytes() && identity == expected_identity)
+    with_save_backup(history, path, &current, || {
+        // The backup can take time; recheck after it for writers that don't honor the lock.
+        let mut latest = Vec::new();
+        file.rewind()?;
+        file.read_to_end(&mut latest)?;
+        if latest != expected || identity_of(path) != expected_identity {
+            return Ok(false);
+        }
+        write_open_file(&mut file, contents)?;
+        file.sync_all()?;
+        drop(file);
+        let (written, identity) = match read_document_file(path) {
+            Ok(current) => current,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        Ok(written == contents.as_bytes() && identity == expected_identity)
+    })
 }
 
-fn write_existing_in_place_locked(path: &Path, contents: &str) -> std::io::Result<()> {
-    let mut file = std::fs::OpenOptions::new().write(true).open(path)?;
+fn write_existing_in_place_locked(history: Option<&History>, path: &Path, contents: &str) -> std::io::Result<()> {
+    let mut file = std::fs::OpenOptions::new().read(true).write(true).open(path)?;
     lock_for_update(&file)?;
-    write_open_file(&mut file, contents)
+    let mut original = Vec::new();
+    file.read_to_end(&mut original)?;
+    with_save_backup(history, path, &original, || {
+        write_open_file(&mut file, contents)?;
+        file.sync_all()?;
+        Ok(true)
+    }).map(|_| ())
 }
 
-fn atomic_write_file(path: &Path, contents: &str) -> std::io::Result<()> {
+fn with_save_backup(
+    history: Option<&History>,
+    path: &Path,
+    original: &[u8],
+    write: impl FnOnce() -> std::io::Result<bool>,
+) -> std::io::Result<bool> {
+    let dir = history.map(History::save_backup_dir)
+        .or_else(|| eframe::storage_dir("dotmdpad").map(|dir| dir.join("save-backups")))
+        .ok_or_else(|| std::io::Error::other("no backup directory available for an in-place save"))?;
+    std::fs::create_dir_all(&dir)?;
+    let stem: String = path.file_stem().and_then(|name| name.to_str()).unwrap_or("document")
+        .chars().take(40).map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect();
+    let mut backup = tempfile::Builder::new().prefix(&format!("{stem}-")).suffix(".bak").tempfile_in(&dir)?;
+    backup.write_all(original)?;
+    backup.as_file().sync_all()?;
+    #[cfg(unix)]
+    for parent in dir.ancestors().take(if history.is_some() { 3 } else { 2 }) {
+        if !parent.as_os_str().is_empty() {
+            File::open(parent)?.sync_all()?;
+        }
+    }
+    // Keep the original bytes if the process dies or the update cannot be verified.
+    let (backup, backup_path) = backup.keep().map_err(|e| e.error)?;
+    drop(backup);
+    match write() {
+        Ok(true) => {
+            if let Err(e) = std::fs::remove_file(&backup_path) {
+                log::warn!("Could not remove save backup {}: {e}", backup_path.display());
+            }
+            Ok(true)
+        }
+        Ok(false) => {
+            log::warn!("In-place save could not be verified; original file backed up at {}", backup_path.display());
+            Ok(false)
+        }
+        Err(e) => Err(std::io::Error::new(e.kind(), format!("{e}; original file backed up at {}", backup_path.display()))),
+    }
+}
+
+fn atomic_write_file(history: Option<&History>, path: &Path, contents: &str) -> std::io::Result<()> {
     let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let existing = std::fs::metadata(&target).ok();
     if existing.as_ref().is_some_and(|m| m.permissions().readonly()) {
-        return write_existing_in_place_locked(&target, contents);
+        return write_existing_in_place_locked(history, &target, contents);
     }
     let permissions = existing.as_ref().map(std::fs::Metadata::permissions);
     let pending = match write_temporary(&target, contents, permissions) {
         Ok(pending) => pending,
         Err(e) if existing.is_some() && can_fallback_in_place(&e) => {
-            return write_existing_in_place_locked(&target, contents);
+            return write_existing_in_place_locked(history, &target, contents);
         }
         Err(e) => return Err(e),
     };
@@ -366,12 +422,12 @@ fn atomic_write_file(path: &Path, contents: &str) -> std::io::Result<()> {
         && !atomic_replacement_preserves_metadata(&target, &pending.path, meta)
     {
         drop(pending);
-        return write_existing_in_place_locked(&target, contents);
+        return write_existing_in_place_locked(history, &target, contents);
     }
     if let Err(e) = replace_file(&pending.path, &target) {
         drop(pending);
         if existing.is_some() && can_fallback_in_place(&e) {
-            return write_existing_in_place_locked(&target, contents);
+            return write_existing_in_place_locked(history, &target, contents);
         }
         return Err(e);
     }
@@ -386,7 +442,7 @@ fn repaint_in(ctx: &egui::Context, seconds: f64) {
 pub fn write_file(history: Option<&History>, path: &Path, doc: &Document) -> Result<(), String> {
     // What the file held before, in case it is the first version the history sees.
     let before = history.and_then(|_| std::fs::read(path).ok()).map(|b| Document::from_bytes(String::new(), None, &b).text);
-    atomic_write_file(path, &doc.contents_for_saving())
+    atomic_write_file(history, path, &doc.contents_for_saving())
         .map_err(|e| format!("Could not save {}: {e}", path.display()))?;
     record_save(history, path, doc, before.as_deref());
     Ok(())
@@ -421,7 +477,7 @@ pub(super) fn write_file_if_unchanged(
         Ok(pending) => pending,
         Err(e) if can_fallback_in_place(&e) => {
             drop(file);
-            let written = match write_existing_in_place_if_unchanged(path, expected, expected_identity, &contents) {
+            let written = match write_existing_in_place_if_unchanged(history, path, expected, expected_identity, &contents) {
                 Ok(written) => written,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
                 Err(e) => return Err(format!("Could not update {}: {e}", path.display())),
@@ -441,7 +497,7 @@ pub(super) fn write_file_if_unchanged(
     };
     if !atomic_replacement_preserves_metadata(&replace_path, &pending.path, &latest_metadata) {
         drop(pending);
-        let written = match write_existing_in_place_if_unchanged(path, expected, expected_identity, &contents) {
+        let written = match write_existing_in_place_if_unchanged(history, path, expected, expected_identity, &contents) {
             Ok(written) => written,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
             Err(e) => return Err(format!("Could not update {}: {e}", path.display())),
@@ -465,7 +521,7 @@ pub(super) fn write_file_if_unchanged(
             return Ok(false);
         }
         if can_fallback_in_place(&e) {
-            let written = match write_existing_in_place_if_unchanged(path, expected, expected_identity, &contents) {
+            let written = match write_existing_in_place_if_unchanged(history, path, expected, expected_identity, &contents) {
                 Ok(written) => written,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
                 Err(e) => return Err(format!("Could not update {}: {e}", path.display())),
@@ -554,7 +610,7 @@ impl DocDisk {
         history: Option<&History>,
         checked: CheckedWrite<'_>,
     ) -> std::io::Result<bool> {
-        let written = match write_existing_in_place_if_unchanged(path, checked.expected, checked.identity, checked.contents) {
+        let written = match write_existing_in_place_if_unchanged(history, path, checked.expected, checked.identity, checked.contents) {
             Ok(written) => written,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 self.missing = true;
@@ -1475,16 +1531,49 @@ mod tests {
     fn in_place_fallback_preserves_file_identity_and_rechecks_contents() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a.md");
+        let history = History::new(dir.path().join("history"));
         let original = b"original";
         std::fs::write(&path, original).unwrap();
         let identity = identity_of(&path);
 
-        assert!(write_existing_in_place_if_unchanged(&path, original, identity, "updated").unwrap());
+        assert!(write_existing_in_place_if_unchanged(Some(&history), &path, original, identity, "updated").unwrap());
         assert_eq!(identity_of(&path), identity);
         assert_eq!(std::fs::read(&path).unwrap(), b"updated");
 
-        assert!(!write_existing_in_place_if_unchanged(&path, original, identity, "stale").unwrap());
+        assert!(!write_existing_in_place_if_unchanged(Some(&history), &path, original, identity, "stale").unwrap());
         assert_eq!(std::fs::read(&path).unwrap(), b"updated");
+        assert_eq!(std::fs::read_dir(history.save_backup_dir()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn in_place_fallback_refuses_to_write_without_a_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.md");
+        let history = History::new(dir.path().join("history"));
+        let original = b"original";
+        std::fs::write(&path, original).unwrap();
+        std::fs::create_dir(dir.path().join("history")).unwrap();
+        std::fs::write(history.save_backup_dir(), b"blocked").unwrap();
+
+        assert!(write_existing_in_place_if_unchanged(Some(&history), &path, original, identity_of(&path), "updated").is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+    }
+
+    #[test]
+    fn failed_in_place_save_retains_the_exact_original_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = History::new(dir.path().join("history"));
+        let path = dir.path().join("a.md");
+        let original = b"\xef\xbb\xbfline 1\r\nline 2\n";
+        std::fs::write(&path, original).unwrap();
+        let error = with_save_backup(Some(&history), &path, original, || {
+            std::fs::write(&path, b"partial")?;
+            Err(std::io::ErrorKind::StorageFull.into())
+        }).unwrap_err();
+        let backup = std::fs::read_dir(history.save_backup_dir()).unwrap().next().unwrap().unwrap().path();
+        assert_eq!(error.kind(), std::io::ErrorKind::StorageFull);
+        assert!(error.to_string().contains(&backup.display().to_string()));
+        assert_eq!(std::fs::read(backup).unwrap(), original);
     }
 
     #[cfg(windows)]
@@ -1500,7 +1589,8 @@ mod tests {
         let mut doc = Document::from_bytes("a.md".into(), Some(path.clone()), b"original");
         doc.text = "updated".into();
 
-        assert!(disk.save_checked(&path, &doc, None, false).unwrap());
+        let history = History::new(dir.path().join("history"));
+        assert!(disk.save_checked(&path, &doc, Some(&history), false).unwrap());
         assert_eq!(std::fs::read_to_string(path).unwrap(), "updated");
         assert_eq!(std::fs::read_to_string(alias).unwrap(), "updated");
     }
@@ -1542,7 +1632,9 @@ mod tests {
         doc.text = "updated".into();
 
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
-        let result = disk.save_checked(&path, &doc, None, false);
+        let data = tempfile::tempdir().unwrap();
+        let history = History::new(data.path().join("history"));
+        let result = disk.save_checked(&path, &doc, Some(&history), false);
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
 
         assert!(result.unwrap());

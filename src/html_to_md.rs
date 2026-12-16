@@ -35,7 +35,7 @@ fn to_markdown(html: &str) -> String {
 fn convert(doc: &Html) -> String {
     let mut blocks = Vec::new();
     collect_blocks(doc.tree.root(), Style::default(), 0, &mut blocks);
-    tidy(&blocks.join("\n\n"))
+    blocks.join("\n\n")
 }
 
 /// Text copied from a code editor (VS Code, JetBrains IDEs…) comes as coloured, preformatted
@@ -557,7 +557,6 @@ fn heading(node: NodeRef<'_, Node>, level: usize, style: Style, depth: usize, ou
 
 fn code_block(node: NodeRef<'_, Node>, el: &Element, depth: usize) -> String {
     let text = raw_text(node, depth);
-    let text = text.strip_prefix('\n').unwrap_or(&text).trim_end_matches('\n');
     let language = std::iter::once(el)
         .chain(node.children().filter_map(element).filter(|c| c.name() == "code"))
         .flat_map(Element::classes)
@@ -567,7 +566,8 @@ fn code_block(node: NodeRef<'_, Node>, el: &Element, depth: usize) -> String {
         .unwrap_or("");
     let longest = text.split(|c| c != '`').map(str::len).max().unwrap_or(0);
     let fence = "`".repeat(longest.max(2) + 1);
-    format!("{fence}{language}\n{text}\n{fence}")
+    let end = if text.is_empty() || text.ends_with('\n') { "" } else { "\n" };
+    format!("{fence}{language}\n{text}{end}{fence}")
 }
 
 fn list(node: NodeRef<'_, Node>, el: &Element, style: Style, depth: usize) -> String {
@@ -710,24 +710,6 @@ fn table(node: NodeRef<'_, Node>, style: Style, depth: usize, out: &mut Vec<Stri
     out.push(lines.join("\n"));
 }
 
-fn tidy(md: &str) -> String {
-    let lines: Vec<&str> = md.lines().map(str::trim_end).collect();
-    let mut out = String::new();
-    let mut blank = 0;
-    for line in lines {
-        if line.is_empty() {
-            blank += 1;
-            continue;
-        }
-        if !out.is_empty() {
-            out.push_str(if blank > 0 { "\n\n" } else { "\n" });
-        }
-        blank = 0;
-        out.push_str(line);
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -816,6 +798,12 @@ mod tests {
         );
         assert_eq!(md("<pre>has ``` inside</pre>"), "````\nhas ``` inside\n````");
         assert_eq!(md("<code>a`b</code>"), "``a`b``");
+    }
+
+    #[test]
+    fn mixed_html_paste_preserves_preformatted_whitespace() {
+        let html = "<p>Example:</p><pre><code>\n  first  \n\n\nlast\t\n\n</code></pre><p>Done.</p>";
+        assert_eq!(md(html), "Example:\n\n```\n\n  first  \n\n\nlast\t\n\n```\n\nDone.");
     }
 
     #[test]

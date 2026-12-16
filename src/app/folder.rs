@@ -57,9 +57,23 @@ pub(super) struct SearchState {
     focus: bool,
     /// When to start the search the user is typing.
     due: Option<f64>,
-    running: Option<(Receiver<SearchResult>, Arc<AtomicBool>)>,
+    running: Option<SearchJob>,
     /// The query the results are for, and the results.
     pub(super) result: Option<(String, SearchResult)>,
+}
+
+struct SearchJob {
+    root: PathBuf,
+    query: String,
+    case_sensitive: bool,
+    receiver: Receiver<SearchResult>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Drop for SearchJob {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
 }
 
 /// The "Go to File" box.
@@ -121,13 +135,16 @@ impl DotMdPadApp {
     /// Show `path` in the sidebar.
     pub(super) fn set_folder(&mut self, ctx: &egui::Context, path: PathBuf) {
         let path = std::path::absolute(&path).unwrap_or(path);
-        if self.settings.folder.as_ref() != Some(&path) {
+        let changed = self.settings.folder.as_ref() != Some(&path);
+        if changed {
             self.folders.folder = None;
-            self.folders.search.result = None;
         }
         self.settings.folder = Some(path);
         self.settings.show_folder = true;
         self.scan_folder(ctx);
+        if changed {
+            self.start_search(ctx);
+        }
     }
 
     pub(super) fn close_folder(&mut self) {
@@ -183,12 +200,21 @@ impl DotMdPadApp {
                 self.scan_folder(ctx);
             }
         }
-        if let Some((rx, _)) = &self.folders.search.running
-            && let Ok(result) = rx.try_recv()
-        {
-            self.folders.search.running = None;
-            let query = self.folders.search.query.clone();
-            self.folders.search.result = Some((query, result));
+        let search = &mut self.folders.search;
+        if let Some(job) = &search.running {
+            match job.receiver.try_recv() {
+                Ok(result) => {
+                    if self.settings.folder.as_ref() == Some(&job.root)
+                        && search.query == job.query
+                        && search.case_sensitive == job.case_sensitive
+                    {
+                        search.result = Some((job.query.clone(), result));
+                    }
+                    search.running = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => search.running = None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
         }
         if let Some(due) = self.folders.search.due {
             let now = ctx.input(|i| i.time);
@@ -239,19 +265,17 @@ impl DotMdPadApp {
     }
 
     pub(super) fn start_search(&mut self, ctx: &egui::Context) {
-        if let Some((_, cancel)) = self.folders.search.running.take() {
-            cancel.store(true, Ordering::Relaxed);
-        }
+        self.folders.search.running = None;
+        self.folders.search.result = None;
+        self.folders.search.due = None;
         let query = self.folders.search.query.clone();
+        let Some(root) = self.settings.folder.clone().filter(|_| !query.is_empty()) else { return };
         let Some(folder) = &self.folders.folder else {
             // Not scanned yet: try again shortly.
             self.folders.search.due = Some(ctx.input(|i| i.time) + SEARCH_DELAY);
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(SEARCH_DELAY));
             return;
         };
-        if query.is_empty() {
-            self.folders.search.result = None;
-            return;
-        }
         let files = folder.files.clone();
         let case = self.folders.search.case_sensitive;
         // Open documents with unsaved changes are searched as they are in the editor.
@@ -262,15 +286,15 @@ impl DotMdPadApp {
             .collect();
         let cancel = Arc::new(AtomicBool::new(false));
         let (tx, rx) = channel();
-        let (stop, ctx) = (cancel.clone(), ctx.clone());
+        let (stop, worker_ctx, worker_query) = (cancel.clone(), ctx.clone(), query.clone());
         std::thread::spawn(move || {
-            let result = workspace::search(&files, &query, case, &open, &stop, MAX_HITS);
+            let result = workspace::search(&files, &worker_query, case, &open, &stop, MAX_HITS);
             if !stop.load(Ordering::Relaxed) {
                 let _ = tx.send(result);
-                ctx.request_repaint();
+                worker_ctx.request_repaint();
             }
         });
-        self.folders.search.running = Some((rx, cancel));
+        self.folders.search.running = Some(SearchJob { root, query, case_sensitive: case, receiver: rx, cancel });
     }
 
     // -----------------------------------------------------------------------
@@ -378,7 +402,10 @@ impl DotMdPadApp {
                 resp.request_focus();
             }
             if resp.changed() {
+                search.running = None;
+                search.result = None;
                 search.due = Some(ctx.input(|i| i.time) + SEARCH_DELAY);
+                ctx.request_repaint_after(std::time::Duration::from_secs_f64(SEARCH_DELAY));
             }
             if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                 run_now = true;
@@ -965,4 +992,39 @@ fn rename_without_replacing_preserves_an_occupied_destination() {
     rename_without_replacing(&from, &to).unwrap();
     assert!(!from.exists());
     assert_eq!(std::fs::read_to_string(&to).unwrap(), "source");
+}
+
+#[test]
+fn folder_search_ignores_results_for_an_old_query_case_or_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let ctx = egui::Context::default();
+    let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+    let settings = crate::settings::Settings {
+        folder: Some(root.clone()),
+        show_folder: false,
+        seen_welcome: true,
+        ..Default::default()
+    };
+    let mut app = DotMdPadApp::with_options(&cc, Vec::new(), settings, None);
+    app.folders.search.query = "current".into();
+
+    for (job_root, query, case_sensitive, accepted) in [
+        (root.clone(), "old", false, false),
+        (root.clone(), "current", true, false),
+        (root.join("old"), "current", false, false),
+        (root, "current", false, true),
+    ] {
+        let (sender, receiver) = channel();
+        sender.send(SearchResult::default()).unwrap();
+        app.folders.search.running = Some(SearchJob {
+            root: job_root,
+            query: query.into(),
+            case_sensitive,
+            receiver,
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+        app.folder_tick(&ctx);
+        assert_eq!(app.folders.search.result.is_some(), accepted);
+    }
 }

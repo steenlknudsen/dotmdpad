@@ -83,6 +83,10 @@ impl History {
         Self { root }
     }
 
+    pub(crate) fn save_backup_dir(&self) -> PathBuf {
+        self.root.join("save-backups")
+    }
+
     fn folder_for_key(&self, key: &str) -> PathBuf {
         let key = if cfg!(windows) { key.to_lowercase() } else { key.to_owned() };
         self.root.join(format!("{:016x}", fnv1a(&key)))
