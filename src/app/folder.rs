@@ -720,12 +720,13 @@ impl DotMdPadApp {
     /// Files to offer in "Go to File": the folder's documents, then recent files elsewhere.
     pub(super) fn go_to_candidates(&self) -> Vec<(String, PathBuf)> {
         let mut out: Vec<(String, PathBuf)> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
         let folder = self.folders.folder.as_ref();
         // Recent and open files first (they are what you most likely want).
         let mut recent: Vec<PathBuf> = self.tab_docs().filter_map(|d| d.path.clone()).collect();
         recent.extend(self.settings.recent_files.iter().cloned());
         for path in recent {
-            if out.iter().all(|(_, p)| p != &path) && path.is_file() {
+            if path.is_file() && seen.insert(path.clone()) {
                 let label = match folder {
                     Some(f) if path.starts_with(&f.root) => f.relative(&path),
                     _ => path.display().to_string(),
@@ -735,7 +736,7 @@ impl DotMdPadApp {
         }
         if let Some(f) = folder {
             for path in &f.files {
-                if out.iter().all(|(_, p)| p != path) {
+                if seen.insert(path.clone()) {
                     out.push((f.relative(path), path.clone()));
                 }
             }
