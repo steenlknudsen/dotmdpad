@@ -1,6 +1,6 @@
 [package]
 name = "dotmdpad"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 rust-version = "1.95"
 description = "A friendly cross-platform Markdown viewer and editor"
