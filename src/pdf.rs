@@ -94,7 +94,14 @@ impl TempDir {
                 .unwrap_or_default()
         );
         let dir = std::env::temp_dir().join(unique);
-        std::fs::create_dir_all(&dir).map_err(|e| format!("Could not create a temporary folder: {e}"))?;
+        #[cfg(unix)]
+        let created = {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new().mode(0o700).create(&dir)
+        };
+        #[cfg(not(unix))]
+        let created = std::fs::create_dir(&dir);
+        created.map_err(|e| format!("Could not create a temporary folder: {e}"))?;
         Ok(Self(dir))
     }
 }
