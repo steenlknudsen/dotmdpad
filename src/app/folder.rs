@@ -190,11 +190,14 @@ impl DotMdPadApp {
             let query = self.folders.search.query.clone();
             self.folders.search.result = Some((query, result));
         }
-        if let Some(due) = self.folders.search.due
-            && ctx.input(|i| i.time) >= due
-        {
-            self.folders.search.due = None;
-            self.start_search(ctx);
+        if let Some(due) = self.folders.search.due {
+            let now = ctx.input(|i| i.time);
+            if now >= due {
+                self.folders.search.due = None;
+                self.start_search(ctx);
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_secs_f64(due - now));
+            }
         }
 
         let focused = ctx.input(|i| i.focused);
