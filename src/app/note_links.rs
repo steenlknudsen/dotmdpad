@@ -251,7 +251,7 @@ impl DotMdPadApp {
             o.commands.retain(|c| match c {
                 egui::OutputCommand::OpenUrl(open) => {
                     let url = open.url.trim();
-                    if url.len() >= 5 && url[..5].eq_ignore_ascii_case("file:") {
+                    if url.get(..5).is_some_and(|prefix| prefix.eq_ignore_ascii_case("file:")) {
                         match file_url_path(url) {
                             Some(path) => targets.push(path),
                             None => errors.push("Blocked an unsafe local or network file link"),
