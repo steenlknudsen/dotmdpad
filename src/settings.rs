@@ -119,7 +119,7 @@ pub struct Settings {
     pub spell_languages: Option<Vec<String>>,
     /// Words added to the dictionary.
     pub personal_words: Vec<String>,
-    /// Tighter UI with the menus folded into a ☰ button (like PyCharm's compact mode).
+    /// Tighter UI with menus folded into a ☰ button and no native title bar on desktop.
     pub compact_ui: bool,
     /// Keep text in a narrow, centered column on wide screens (otherwise full width).
     pub limit_line_width: bool,

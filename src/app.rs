@@ -473,6 +473,8 @@ impl DotMdPadApp {
         #[cfg(not(target_arch = "wasm32"))]
         add_fallback_fonts(ctx);
         configure_style(ctx, settings.compact_ui);
+        #[cfg(not(target_arch = "wasm32"))]
+        ctx.send_viewport_cmd(ViewportCommand::Decorations(!settings.compact_ui));
         ctx.set_theme(settings.theme.preference());
 
         #[cfg(not(target_arch = "wasm32"))]
@@ -1908,12 +1910,18 @@ impl DotMdPadApp {
                      Off: lines use the full window width.",
                 );
                 let mut compact = self.settings.compact_ui;
+                let compact_hint = if IS_WEB {
+                    "Smaller toolbars and spacing; the menus move into the ☰ button"
+                } else {
+                    "Hide the native title bar and move the menus into the ☰ button. Turn off for classic mode."
+                };
                 if ui
                     .checkbox(&mut compact, "Compact mode")
-                    .on_hover_text("Smaller toolbars and spacing; the menus move into the ☰ button")
+                    .on_hover_text(compact_hint)
                     .changed()
                 {
                     self.set_compact(&ctx, compact);
+                    ui.close();
                 }
                 ui.separator();
                 ui.menu_button("Theme", |ui| {
@@ -1977,6 +1985,38 @@ impl DotMdPadApp {
     fn set_compact(&mut self, ctx: &egui::Context, compact: bool) {
         self.settings.compact_ui = compact;
         configure_style(ctx, compact);
+        #[cfg(not(target_arch = "wasm32"))]
+        ctx.send_viewport_cmd(ViewportCommand::Decorations(!compact));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn window_controls(ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+        let button = |ui: &mut Ui, icon, label| {
+            let response = tool_button(ui, icon, label);
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, response.enabled(), label));
+            response.clicked()
+        };
+        if button(ui, "×", "Close window") {
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+        }
+        let (icon, tip) = if maximized { ("🗗", "Restore window") } else { ("⊞", "Maximize window") };
+        if button(ui, icon, tip) {
+            ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized));
+        }
+        if button(ui, "−", "Minimize window") {
+            ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+        }
+        let grip = ui
+            .add(egui::Label::new("…").sense(egui::Sense::click_and_drag()))
+            .on_hover_cursor(egui::CursorIcon::Grab)
+            .on_hover_text("Drag to move the window; double-click to maximize or restore");
+        if grip.double_clicked() {
+            ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized));
+        } else if grip.drag_started_by(egui::PointerButton::Primary) {
+            ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+        }
     }
 
     fn toolbar(&mut self, ui: &mut Ui) {
@@ -2171,6 +2211,25 @@ impl DotMdPadApp {
             }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                #[cfg(not(any(target_arch = "wasm32", target_os = "macos")))]
+                if self.settings.compact_ui
+                    && !ctx.input(|i| i.viewport().maximized.unwrap_or(false) || i.viewport().fullscreen.unwrap_or(false))
+                {
+                    let (rect, grip) = ui.allocate_exact_size(vec2(16.0, 16.0), egui::Sense::drag());
+                    let grip = grip
+                        .on_hover_cursor(egui::CursorIcon::ResizeNwSe)
+                        .on_hover_text("Drag to resize the window");
+                    let corner = rect.right_bottom() - vec2(2.0, 2.0);
+                    for length in [4.0, 8.0, 12.0] {
+                        ui.painter().line_segment(
+                            [corner - vec2(length, 0.0), corner - vec2(0.0, length)],
+                            egui::Stroke::new(1.0, weak),
+                        );
+                    }
+                    if grip.drag_started_by(egui::PointerButton::Primary) {
+                        ctx.send_viewport_cmd(ViewportCommand::BeginResize(egui::ResizeDirection::SouthEast));
+                    }
+                }
                 let mut words = format!(
                     "{} word{} · {} characters",
                     stats.words,
@@ -2968,7 +3027,17 @@ impl eframe::App for DotMdPadApp {
         };
         egui::Panel::top("toolbar")
             .frame(egui::Frame::side_top_panel(&ctx.global_style()).inner_margin(toolbar_margin))
-            .show(ui, |ui| self.toolbar(ui));
+            .show(ui, |ui| {
+                #[cfg(not(target_arch = "wasm32"))]
+                if compact && !ctx.input(|i| i.viewport().fullscreen.unwrap_or(false)) {
+                    ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                        Self::window_controls(ui);
+                        ui.with_layout(Layout::top_down(Align::Min), |ui| self.toolbar(ui));
+                    });
+                    return;
+                }
+                self.toolbar(ui);
+            });
         let tab_margin = if compact { egui::Margin::symmetric(4, 1) } else { egui::Margin::symmetric(8, 3) };
         egui::Panel::top("tab-bar")
             .frame(egui::Frame::side_top_panel(&ctx.global_style()).inner_margin(tab_margin))

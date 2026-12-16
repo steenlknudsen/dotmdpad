@@ -124,6 +124,42 @@ impl Harness {
 }
 
 // ---------------------------------------------------------------------------
+// Window chrome
+// ---------------------------------------------------------------------------
+
+#[test]
+fn desktop_window_starts_compact_and_switches_decorations_with_mode() {
+    use egui_kittest::kittest::Queryable as _;
+
+    let mut harness = egui_kittest::Harness::builder()
+        .with_size([1100.0, 700.0])
+        .with_accessibility_check(false)
+        .build_eframe(|cc| DotMdPadApp::with_options(cc, Vec::new(), settings(false), None));
+    let decorations = |output: &egui::FullOutput, enabled| {
+        output.viewport_output[&egui::ViewportId::ROOT].commands.contains(&ViewportCommand::Decorations(enabled))
+    };
+
+    harness.get_by_label("Close window");
+    harness.get_by_label("☰").click();
+    harness.run();
+    harness.get_by_label("View").hover();
+    harness.run();
+    harness.get_by_label("Compact mode").click();
+    harness.step();
+    assert!(decorations(harness.output(), true));
+    harness.run();
+    assert!(harness.query_by_label("Close window").is_none());
+
+    harness.get_by_label("View").click();
+    harness.run();
+    harness.get_by_label("Compact mode").click();
+    harness.step();
+    assert!(decorations(harness.output(), false));
+    harness.run();
+    harness.get_by_label("Close window");
+}
+
+// ---------------------------------------------------------------------------
 // Auto-save, outside changes, deleted files
 // ---------------------------------------------------------------------------
 

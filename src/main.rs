@@ -88,6 +88,7 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_title("dotMDpad")
             .with_app_id("dotmdpad")
+            .with_decorations(false)
             .with_inner_size([1200.0, 800.0])
             .with_min_inner_size([520.0, 360.0])
             .with_icon(icon::icon_data())
