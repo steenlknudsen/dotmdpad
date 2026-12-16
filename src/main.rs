@@ -112,6 +112,9 @@ fn windows_setup(installing: bool) -> eframe::Result {
             .set_description(text)
             .set_level(if ok { rfd::MessageLevel::Info } else { rfd::MessageLevel::Error })
             .show();
+        if !ok {
+            std::process::exit(1);
+        }
     };
     let Some(layout) = install::Layout::standard() else {
         report(false, "Could not find the folders to install into.".to_owned());

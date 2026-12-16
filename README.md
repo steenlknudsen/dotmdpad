@@ -52,7 +52,7 @@ and in the **browser** via WebAssembly.
   restore it; the text before a restore is kept too. Up to 100 versions per file
 - **One window** (desktop): opening another file while dotMDpad is running (double-click,
   *Open with*, command line) adds a tab to the open window. `--new-window` starts a separate one
-- **Installs itself on Windows** (*Help → Install on This PC…* or `dotmdpad.exe --install`):
+- **Windows setup** (`dotmdpad-setup.exe` or *Help → Install on This PC…*):
   for the current user, without administrator rights: Start menu entry, `.md` files open with
   a double-click, and removal in *Settings → Apps*
 - **Folder sidebar** (desktop, *File → Open Folder…*, `Alt+1`, or open/drop a folder): the
@@ -158,14 +158,18 @@ cargo run --release -- ~/notes         # open a folder in the sidebar
 The binary is `target/release/dotmdpad` (`dotmdpad.exe` on Windows). It is self-contained,
 so you can copy it anywhere.
 
-**Installing on Windows:** the program file is also its installer. Run it and choose
-*Help → Install on This PC…*, or run `dotmdpad.exe --install`. It copies itself to
+**Installing on Windows:** run `dotmdpad-setup.exe`, or install from the portable program
+with *Help → Install on This PC…* or `dotmdpad.exe --install`. Setup copies the app to
 `%LOCALAPPDATA%\Programs\dotMDpad`, adds a Start menu entry, registers for `.md` files (it
 becomes the default where no other app has claimed them; otherwise choose it under
 *Settings → Default apps*, which Windows requires you to confirm yourself) and appears in
 *Settings → Apps* for uninstalling (or run `dotmdpad.exe --uninstall`). No administrator rights
 are needed. Start dotMDpad normally rather than from an elevated program: Windows blocks
 dragging files from Explorer into programs running as administrator.
+
+To package the standalone setup EXE from source, run `.\packaging\windows\build.ps1`
+in PowerShell. See the [installation guide](docs/install.md#build-the-setup-exe)
+for prerequisites and the output path.
 
 ### Linux
 

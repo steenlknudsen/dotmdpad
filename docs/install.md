@@ -21,34 +21,42 @@ directory containing `Cargo.toml`.
 
 ## Windows
 
-1. If building from source, install the Visual Studio Build Tools with the
-   **Desktop development with C++** workload and a Windows SDK. Then build
-   dotMDpad in PowerShell:
+If [GitHub Releases](https://github.com/steenlknudsen/dotmdpad/releases) offers
+`dotmdpad-setup.exe` for your processor, download it, double-click it, and
+confirm the installation. Then start **dotMDpad** from the Start menu.
 
-   ```powershell
-   cargo +stable build --release --locked
-   ```
+Setup installs for your account without administrator rights. It copies the
+app to `%LOCALAPPDATA%\Programs\dotMDpad` and adds it to **Open with** for
+Markdown files. If another app already opens `.md` files, use
+**Settings → Apps → Default apps** to switch.
 
-   The build produces `target\release\dotmdpad.exe`. If you already have a
-   downloaded `dotmdpad.exe`, skip the build.
-
-2. Open `dotmdpad.exe` as your normal user. Choose **Help → Install on This PC…**
-   (open the **☰** menu first in Compact mode). You can also install from
-   PowerShell, using the path to your copy:
-
-   ```powershell
-   .\target\release\dotmdpad.exe --install
-   ```
-
-3. Start **dotMDpad** from the Start menu. No administrator rights are needed.
-   The installer copies the app to `%LOCALAPPDATA%\Programs\dotMDpad` and adds
-   dotMDpad to **Open with** for Markdown files. If another app already opens
-   `.md` files, use **Settings → Apps → Default apps** to switch.
-
-You can run `dotmdpad.exe` without installing it. To update an installation,
-close the installed app and run `--install` from the newer executable. To
-remove it, choose **dotMDpad → Uninstall** in **Settings → Apps → Installed apps**.
+To update, close the installed app and run the newer setup. To remove it,
+choose **dotMDpad → Uninstall** in **Settings → Apps → Installed apps**.
 Uninstalling leaves your documents, settings, and version history intact.
+
+### Build the setup EXE
+
+Install the Visual Studio Build Tools with the **Desktop development with C++**
+workload and a Windows SDK. With a native Rust MSVC toolchain, run this from
+the repository in PowerShell:
+
+```powershell
+.\packaging\windows\build.ps1
+```
+
+The script prints the path to `dotmdpad-setup.exe`, for example
+`target\x86_64-pc-windows-msvc\release\installer\dotmdpad-setup.exe`. The
+setup EXE bundles the app, so you only need to distribute that one file.
+
+### Use the portable EXE
+
+You can run `dotmdpad.exe` without installing it. To build just the portable
+EXE, run `cargo +stable build --release --locked`; the default output is
+`target\release\dotmdpad.exe`.
+
+The portable EXE can also install or update itself. Choose
+**Help → Install on This PC…** (open the **☰** menu first in Compact mode) or run
+`dotmdpad.exe --install` using the path to your copy.
 
 ## Linux
 

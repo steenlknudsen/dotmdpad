@@ -2,9 +2,9 @@
 //!
 //! dotMDpad copies itself to `%LOCALAPPDATA%\Programs\dotMDpad`, adds a Start menu shortcut,
 //! registers for Markdown files (*Open with*, *Default apps*, and the default for `.md` when no
-//! other app has claimed it) and adds itself to *Settings → Apps* for uninstalling. The same
-//! program file is the installer (`dotmdpad.exe --install`, or *Help → Install on This PC…*)
-//! and the uninstaller (`--uninstall`).
+//! other app has claimed it) and adds itself to *Settings → Apps* for uninstalling.
+//! `dotmdpad-setup.exe` runs the bundled program's `--install` command. The portable
+//! program also offers *Help → Install on This PC…* and `--uninstall`.
 
 use std::fs;
 use std::path::{Path, PathBuf};
