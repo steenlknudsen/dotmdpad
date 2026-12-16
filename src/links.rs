@@ -195,40 +195,43 @@ pub fn normalize(path: &Path) -> PathBuf {
     out
 }
 
-/// Are these the same file? (Letter case is ignored on Windows and macOS.)
+/// Are these the same path? Differently cased spellings must resolve to the same entry.
 pub fn same_file(a: &Path, b: &Path) -> bool {
-    let (a, b) = (normalize(a), normalize(b));
-    if cfg!(any(windows, target_os = "macos")) {
-        a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
-    } else {
-        a == b
-    }
+    a == b || same_normalized_path(&normalize(a), &normalize(b))
 }
 
-fn components_eq(a: &Component<'_>, b: &Component<'_>) -> bool {
-    if std::mem::discriminant(a) != std::mem::discriminant(b) {
-        return false;
+fn same_normalized_path(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
     }
-    if cfg!(any(windows, target_os = "macos")) {
-        a.as_os_str().to_string_lossy().to_lowercase() == b.as_os_str().to_string_lossy().to_lowercase()
-    } else {
-        a == b
-    }
+    // Filtering potential case aliases first avoids filesystem lookups for unrelated notes.
+    let case_variant = a.as_os_str().eq_ignore_ascii_case(b.as_os_str())
+        || a.to_str().zip(b.to_str()).is_some_and(|(a, b)| {
+            (!a.is_ascii() || !b.is_ascii()) && a.to_lowercase() == b.to_lowercase()
+        });
+    case_variant
+        && std::fs::canonicalize(a).is_ok_and(|a| std::fs::canonicalize(b).is_ok_and(|b| a == b))
 }
 
 /// `path` is `dir` or inside it.
 fn inside(path: &Path, dir: &Path) -> Option<PathBuf> {
     let (p, d) = (normalize(path), normalize(dir));
-    let p_parts: Vec<_> = p.components().collect();
-    let d_parts: Vec<_> = d.components().collect();
-    if p_parts.len() < d_parts.len() || !d_parts.iter().zip(&p_parts).all(|(a, b)| components_eq(a, b)) {
-        return None;
+    if let Ok(rest) = p.strip_prefix(&d) {
+        return Some(rest.to_path_buf());
     }
-    let mut rest = PathBuf::new();
-    for part in &p_parts[d_parts.len()..] {
-        rest.push(part.as_os_str());
+    let depth = p.components().count().checked_sub(d.components().count())?;
+    let prefix = p.ancestors().nth(depth)?;
+    // After a rename the old entry may be missing. Its final component must then match
+    // exactly, but the filesystem can still verify differently cased parent paths.
+    let same_parent_and_name = || {
+        prefix.file_name().is_some_and(|name| Some(name) == d.file_name())
+            && prefix.parent().zip(d.parent()).is_some_and(|(a, b)| same_normalized_path(a, b))
+    };
+    if same_normalized_path(prefix, &d) || same_parent_and_name() {
+        p.strip_prefix(prefix).ok().map(Path::to_path_buf)
+    } else {
+        None
     }
-    Some(rest)
 }
 
 /// The address for a link from a note in `from_dir` to `target`: relative, with `/`, and
@@ -237,7 +240,7 @@ pub fn link_to(from_dir: &Path, target: &Path) -> String {
     let (from, target) = (normalize(from_dir), normalize(target));
     let from_parts: Vec<_> = from.components().collect();
     let target_parts: Vec<_> = target.components().collect();
-    let common = from_parts.iter().zip(&target_parts).take_while(|(a, b)| components_eq(a, b)).count();
+    let common = from_parts.iter().zip(&target_parts).take_while(|(a, b)| a == b).count();
     if common == 0 {
         // Another drive: an absolute link is all that works.
         return percent_encode(&target.to_string_lossy().replace('\\', "/"));
@@ -359,8 +362,7 @@ mod tests {
     }
 
     #[test]
-    fn inside_and_retarget_handle_unicode_case_folding_and_roots() {
-        // 'İ' (2 bytes) lowercases to "i\u{307}" (3 bytes), 'ẞ' (3 bytes) to "ß" (2 bytes).
+    fn inside_and_retarget_handle_unicode_names_and_roots() {
         assert_eq!(inside(Path::new("/a/İİİ.md"), Path::new("/a")), Some(PathBuf::from("İİİ.md")));
         assert_eq!(inside(Path::new("/noté/İstanbul.md"), Path::new("/noté")), Some(PathBuf::from("İstanbul.md")));
         assert_eq!(inside(Path::new("/notes/İstanbul/a.md"), Path::new("/notes")), Some(PathBuf::from("İstanbul/a.md")));
@@ -390,6 +392,51 @@ mod tests {
         let dir = Path::new("/n/projects");
         let target = Path::new("/n/ideas/big idea (2).md");
         assert_eq!(resolve(dir, &link_to(dir, target)), Some(target.to_path_buf()));
+    }
+
+    #[test]
+    fn case_variants_only_match_when_the_filesystem_resolves_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let upper = dir.path().join("Note.md");
+        let lower = dir.path().join("note.md");
+        std::fs::write(&upper, "upper").unwrap();
+        if lower.exists() {
+            assert!(same_file(&upper, &lower), "both spellings open the same path");
+        } else {
+            std::fs::write(&lower, "lower").unwrap();
+            assert!(!same_file(&upper, &lower), "case variants can be distinct files");
+        }
+
+        let moved = dir.path().join("Moved.md");
+        std::fs::rename(&upper, &moved).unwrap();
+        assert!(!same_file(&upper, &lower), "a missing spelling is not an alias");
+        let md = "[upper](Note.md) [lower](note.md)";
+        let (text, changed) = retarget(md, dir.path(), &upper, &moved).unwrap();
+        assert_eq!((text.as_str(), changed), ("[upper](Moved.md) [lower](note.md)", 1));
+    }
+
+    #[test]
+    fn retarget_checks_parent_casing_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("Notes");
+        std::fs::create_dir(&folder).unwrap();
+        let old = folder.join("Old.md");
+        let new = folder.join("New.md");
+        std::fs::write(&new, "moved").unwrap();
+        let md = "[note](notes/Old.md)";
+        let result = retarget(md, dir.path(), &old, &new);
+        if dir.path().join("notes").exists() {
+            assert_eq!(result, Some(("[note](Notes/New.md)".into(), 1)));
+        } else {
+            assert_eq!(result, None);
+        }
+    }
+
+    #[test]
+    fn relative_links_preserve_differently_cased_directory_names() {
+        let from = Path::new("/notes/Projects");
+        let target = Path::new("/notes/projects/plan.md");
+        assert_eq!(resolve(from, &link_to(from, target)), Some(target.to_path_buf()));
     }
 
     #[test]

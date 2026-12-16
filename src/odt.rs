@@ -138,6 +138,7 @@ struct Writer<'a> {
     table: Option<TableState>,
     table_count: usize,
     style: u8,
+    inline_styles: Vec<u8>,
     image: Option<ImageState>,
     code_block: Option<String>,
     pictures: Vec<Picture>,
@@ -189,6 +190,11 @@ impl Writer<'_> {
         } else {
             self.out.push_str(&format!("<text:span text:style-name=\"T{flags}\">{body}</text:span>"));
         }
+    }
+
+    fn push_inline_style(&mut self, style: u8) {
+        self.inline_styles.push(self.style);
+        self.style |= style;
     }
 
     fn image(&mut self, state: ImageState) {
@@ -439,9 +445,9 @@ impl Writer<'_> {
                 self.close_para();
                 self.out.push_str("<table:table-cell table:style-name=\"TblCell\" office:value-type=\"string\">");
             }
-            Tag::Emphasis => self.style |= ITALIC,
-            Tag::Strong => self.style |= BOLD,
-            Tag::Strikethrough => self.style |= STRIKE,
+            Tag::Emphasis => self.push_inline_style(ITALIC),
+            Tag::Strong => self.push_inline_style(BOLD),
+            Tag::Strikethrough => self.push_inline_style(STRIKE),
             Tag::Link { dest_url, .. } => {
                 self.ensure_para();
                 self.out.push_str(&format!(
@@ -507,9 +513,9 @@ impl Writer<'_> {
                     t.col += 1;
                 }
             }
-            TagEnd::Emphasis => self.style &= !ITALIC,
-            TagEnd::Strong => self.style &= !BOLD,
-            TagEnd::Strikethrough => self.style &= !STRIKE,
+            TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough => {
+                self.style = self.inline_styles.pop().unwrap_or(self.style);
+            }
             TagEnd::Link => {
                 self.ensure_para();
                 self.out.push_str("</text:a>");
@@ -789,6 +795,7 @@ pub fn markdown_to_odt(
         table: None,
         table_count: 0,
         style: 0,
+        inline_styles: Vec::new(),
         image: None,
         code_block: None,
         pictures: Vec::new(),
@@ -911,6 +918,20 @@ mod tests {
         assert!(xml.contains("raw html"));
         assert!(xml.contains("line<text:line-break/>break"));
         assert!(!xml.contains(FN_START) && !xml.contains(FN_END));
+    }
+
+    #[test]
+    fn nested_inline_styles_survive_the_inner_close() {
+        for (markdown, style) in [
+            ("**outer __inner__ tail** plain", BOLD),
+            ("*outer _inner_ tail* plain", ITALIC),
+            ("~~outer ~inner~ tail~~ plain", STRIKE),
+        ] {
+            let xml = content_of(markdown);
+            assert!(xml.contains(&format!("text:style-name=\"T{style}\"> tail</text:span> plain")), "{xml}");
+        }
+        let xml = content_of("> # **inner** heading tail");
+        assert!(xml.contains("text:style-name=\"T1\"> heading tail</text:span>"));
     }
 
     #[test]
