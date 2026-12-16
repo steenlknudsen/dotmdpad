@@ -257,6 +257,8 @@ fn percent_encode(s: &str) -> String {
             '<' => out.push_str("%3C"),
             '>' => out.push_str("%3E"),
             '%' => out.push_str("%25"),
+            '#' => out.push_str("%23"),
+            '?' => out.push_str("%3F"),
             _ => out.push(c),
         }
     }
