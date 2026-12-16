@@ -2,6 +2,8 @@
 //! stored next to the document and linked with a relative path, so the document's folder
 //! stays self-contained (it can be zipped, synced or committed as a whole).
 
+use std::fs::{File, OpenOptions};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -49,13 +51,40 @@ fn tidy_file_name(path: &Path) -> (String, String) {
     (stem, ext)
 }
 
-/// `dir/stem.ext`, or `dir/stem-2.ext`, `dir/stem-3.ext`… if that already exists.
-fn unique_path(dir: &Path, stem: &str, ext: &str) -> PathBuf {
-    let first = dir.join(format!("{stem}.{ext}"));
-    if !first.exists() {
-        return first;
+/// Reserve `dir/stem.ext` or the next numbered name and write through that handle.
+fn write_unique_image(
+    dir: &Path,
+    stem: &str,
+    ext: &str,
+    write: impl FnOnce(&mut File) -> image::ImageResult<()>,
+) -> Result<PathBuf, String> {
+    let mut index = 1_u64;
+    let (path, mut file) = loop {
+        let name = if index == 1 { format!("{stem}.{ext}") } else { format!("{stem}-{index}.{ext}") };
+        let path = dir.join(name);
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(file) => break (path, file),
+            // Windows can return AccessDenied when the name belongs to a directory.
+            Err(e)
+                if e.kind() == io::ErrorKind::AlreadyExists
+                    || (cfg!(windows)
+                        && e.kind() == io::ErrorKind::PermissionDenied
+                        && std::fs::symlink_metadata(&path).is_ok()) =>
+            {
+                index += 1;
+            }
+            Err(e) => return Err(format!("Could not create {}: {e}", path.display())),
+        }
+    };
+    let result = write(&mut file);
+    drop(file);
+    if let Err(e) = result {
+        if let Err(cleanup) = std::fs::remove_file(&path) {
+            log::warn!("Could not remove partial image {}: {cleanup}", path.display());
+        }
+        return Err(format!("Could not save the image to {}: {e}", path.display()));
     }
-    (2..).map(|n| dir.join(format!("{stem}-{n}.{ext}"))).find(|p| !p.exists()).expect("some free name")
+    Ok(path)
 }
 
 /// What happened to a dropped image.
@@ -77,9 +106,13 @@ pub fn add_file(doc_dir: &Path, source: &Path) -> Result<Added, String> {
     let dir = doc_dir.join(IMAGE_DIR);
     std::fs::create_dir_all(&dir).map_err(|e| format!("Could not create {}: {e}", dir.display()))?;
     let (stem, ext) = tidy_file_name(source);
-    let dest = unique_path(&dir, &stem, &ext);
-    std::fs::copy(source, &dest).map_err(|e| format!("Could not copy {}: {e}", source.display()))?;
-    let link = relative_link(doc_dir, &dest).unwrap_or_else(|| format!("{IMAGE_DIR}/{stem}.{ext}"));
+    let mut input = File::open(source).map_err(|e| format!("Could not read {}: {e}", source.display()))?;
+    let dest = write_unique_image(&dir, &stem, &ext, |file| {
+        io::copy(&mut input, file)?;
+        Ok(())
+    })?;
+    let name = dest.file_name().unwrap_or_default().to_string_lossy();
+    let link = relative_link(doc_dir, &dest).unwrap_or_else(|| format!("{IMAGE_DIR}/{name}"));
     Ok(Added { markdown: markdown_image(&alt, &link), copied_to: Some(link) })
 }
 
@@ -90,11 +123,10 @@ pub fn add_pasted(doc_dir: &Path, image: &egui::ColorImage, now: SystemTime) -> 
     let buffer = image::RgbaImage::from_raw(w as u32, h as u32, rgba).ok_or("The pasted image is empty.")?;
     let dir = doc_dir.join(IMAGE_DIR);
     std::fs::create_dir_all(&dir).map_err(|e| format!("Could not create {}: {e}", dir.display()))?;
-    let dest = unique_path(&dir, &format!("image-{}", timestamp(now)), "png");
-    buffer
-        .save_with_format(&dest, image::ImageFormat::Png)
-        .map_err(|e| format!("Could not save the image to {}: {e}", dest.display()))?;
-    let name = dest.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let dest = write_unique_image(&dir, &format!("image-{}", timestamp(now)), "png", |file| {
+        buffer.write_to(file, image::ImageFormat::Png)
+    })?;
+    let name = dest.file_name().unwrap_or_default().to_string_lossy();
     let link = format!("{IMAGE_DIR}/{name}");
     Ok(Added { markdown: markdown_image("image", &link), copied_to: Some(link) })
 }
@@ -119,6 +151,8 @@ fn timestamp(now: SystemTime) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write as _;
+    use std::sync::Barrier;
     use std::time::Duration;
 
     struct TempDir(PathBuf);
@@ -207,5 +241,58 @@ mod tests {
         // Pasting again in the same second gets a new name.
         let again = add_pasted(&tmp.0, &image, t).unwrap();
         assert_eq!(again.copied_to.as_deref(), Some("images/image-20261120-083502-2.png"));
+        // A directory occupying the next candidate name is also skipped.
+        std::fs::create_dir(tmp.0.join(IMAGE_DIR).join("image-20261120-083502-3.png")).unwrap();
+        let next = add_pasted(&tmp.0, &image, t).unwrap();
+        assert_eq!(next.copied_to.as_deref(), Some("images/image-20261120-083502-4.png"));
+    }
+
+    #[test]
+    fn concurrent_drop_and_paste_keep_both_images() {
+        let docs = TempDir::new("concurrent");
+        let other = TempDir::new("concurrent-source");
+        let source = other.0.join("image-19700101-000000.png");
+        std::fs::write(&source, b"dropped image").unwrap();
+        let image = egui::ColorImage::from_rgba_unmultiplied([1, 1], &[0, 0, 255, 255]);
+        let start = Barrier::new(2);
+        let (dropped, pasted) = std::thread::scope(|scope| {
+            let dropped = scope.spawn(|| {
+                start.wait();
+                add_file(&docs.0, &source).unwrap()
+            });
+            start.wait();
+            let pasted = add_pasted(&docs.0, &image, SystemTime::UNIX_EPOCH).unwrap();
+            (dropped.join().unwrap().copied_to.unwrap(), pasted.copied_to.unwrap())
+        });
+        assert_ne!(dropped, pasted);
+        assert_eq!(std::fs::read(docs.0.join(dropped)).unwrap(), b"dropped image");
+        let saved = image::open(docs.0.join(pasted)).unwrap().to_rgba8();
+        assert_eq!(saved.get_pixel(0, 0).0, [0, 0, 255, 255]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn image_creation_does_not_follow_a_dangling_symlink() {
+        let docs = TempDir::new("dangling-link");
+        let images = docs.0.join(IMAGE_DIR);
+        std::fs::create_dir(&images).unwrap();
+        let missing = docs.0.join("missing.png");
+        std::os::unix::fs::symlink(&missing, images.join("image-19700101-000000.png")).unwrap();
+        let image = egui::ColorImage::from_rgba_unmultiplied([1, 1], &[0, 0, 0, 255]);
+
+        let added = add_pasted(&docs.0, &image, SystemTime::UNIX_EPOCH).unwrap();
+        assert_eq!(added.copied_to.as_deref(), Some("images/image-19700101-000000-2.png"));
+        assert!(!missing.exists());
+    }
+
+    #[test]
+    fn failed_image_writes_remove_the_partial_file() {
+        let tmp = TempDir::new("failed-write");
+        let result = write_unique_image(&tmp.0, "image", "png", |file| {
+            file.write_all(b"partial image")?;
+            Err(io::Error::other("simulated write failure").into())
+        });
+        assert!(result.unwrap_err().contains("simulated write failure"));
+        assert_eq!(std::fs::read_dir(&tmp.0).unwrap().count(), 0);
     }
 }
