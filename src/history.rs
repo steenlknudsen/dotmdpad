@@ -152,6 +152,11 @@ impl History {
     fn write_version(&self, doc: &Path, text: &str, time: SystemTime, kind: Kind) -> io::Result<()> {
         let folder = self.existing_folder(doc);
         fs::create_dir_all(&folder)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&folder, fs::Permissions::from_mode(0o700))?;
+        }
         let label = folder.join("path.txt");
         if !label.exists() {
             let tmp_label = folder.join(format!("path-{}.tmp", std::process::id()));
