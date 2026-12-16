@@ -531,7 +531,8 @@ impl DotMdPadApp {
                 if path.exists() {
                     return Err(format!("“{}” already exists", file_name_of(&path)));
                 }
-                std::fs::write(&path, "").map_err(|e| format!("Could not create the file: {e}"))?;
+                std::fs::OpenOptions::new().write(true).create_new(true).open(&path)
+                    .map_err(|e| format!("Could not create the file: {e}"))?;
                 self.scan_folder(ctx);
                 self.open_path(ctx, path);
                 self.toast = None;
