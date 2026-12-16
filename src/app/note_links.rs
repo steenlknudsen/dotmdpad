@@ -390,7 +390,7 @@ fn is_blocked_executable(path: &Path) -> bool {
 
 /// The local path of a `file:///…` (or `file://localhost/…`) URL. Rejects remote hosts / UNC.
 fn file_url_path(url: &str) -> Option<PathBuf> {
-    if url.len() < 7 || !url[..7].eq_ignore_ascii_case("file://") {
+    if !url.get(..7).is_some_and(|prefix| prefix.eq_ignore_ascii_case("file://")) {
         return None;
     }
     let rest = &url[7..];
