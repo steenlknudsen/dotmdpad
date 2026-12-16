@@ -1,0 +1,120 @@
+[package]
+name = "dotmdpad"
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.95"
+description = "A friendly cross-platform Markdown viewer and editor"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+eframe = { version = "0.37", features = ["persistence"] }
+# Bundle the icon/emoji fonts so toolbar icons look the same on every platform (incl. web).
+egui = { version = "0.37", features = ["monochrome_emoji_fonts"] }
+egui_extras = { version = "0.37", features = ["image", "file", "http", "svg"] }
+egui_commonmark = { version = "0.26", features = ["better_syntax_highlighting"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
+serde = { version = "1", features = ["derive"] }
+# OpenDocument export: .odt files are ZIP archives. Pure-Rust deflate so it also works on the web.
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+log = "0.4"
+# Pattern matching for auto-format (already used by other dependencies).
+regex = "1"
+
+# Native desktop (Windows, Linux, macOS)
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rfd = "0.18"
+open = "5"
+env_logger = "0.11"
+# Paste from web pages and Word: read the clipboard's HTML (egui only passes on plain text)…
+arboard = { version = "3.7", default-features = false }
+# …and parse it, tolerating whatever browsers and Office put there.
+scraper = "0.29"
+ego-tree = "0.11"
+# Version history: show what changed between versions, with local dates and times.
+similar = "3.2"
+jiff = "0.2"
+# Folder sidebar: deleted files go to the Recycle Bin / Trash.
+trash = "5.2"
+# Spell check with Hunspell dictionaries (pure Rust), in the user's language.
+spellbook = "0.4"
+sys-locale = "0.3"
+# More spelling languages: read dictionaries that aren't UTF-8…
+encoding_rs = "0.8"
+tempfile = "3"
+
+# …and download them, using the system's certificates and proxy (which matters on company
+# networks): Windows' own TLS on Windows (small), Rustls elsewhere (no OpenSSL needed on Linux).
+[target.'cfg(windows)'.dependencies.ureq]
+version = "3"
+default-features = false
+features = ["native-tls-no-default", "win-system-proxy"]
+
+[target.'cfg(all(not(windows), not(target_arch = "wasm32")))'.dependencies.ureq]
+version = "3"
+default-features = false
+features = ["rustls", "platform-verifier"]
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
+# Direct printing (Windows print dialog, built-in PDF renderer, GDI printing).
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Data_Pdf",
+    "Foundation",
+    "Storage",
+    "Storage_Streams",
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Printing",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Registry",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_Storage_Xps",
+    "Win32_System_Memory",
+    "Win32_System_WinRT",
+    "Win32_UI_Controls_Dialogs",
+    "Win32_UI_Input_KeyboardAndMouse",
+] }
+
+# Web (WebAssembly)
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+rfd = "0.18"
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+web-sys = { version = "0.3", features = [
+    "Window",
+    "Document",
+    "Element",
+    "HtmlElement",
+    "HtmlCanvasElement",
+    "HtmlAnchorElement",
+    "HtmlIFrameElement",
+    "Blob",
+    "BlobPropertyBag",
+    "Url",
+    "CssStyleDeclaration",
+    "Storage",
+] }
+console_error_panic_hook = "0.1"
+
+[dev-dependencies]
+tempfile = "3"
+ron = "0.12"
+quick-xml = "0.42"
+# Pictures of the real UI, rendered without a window (see `screenshots` in src/app/flows.rs).
+egui_kittest = { version = "0.37", features = ["wgpu", "eframe"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true
+
+# Faster dev builds of heavy dependencies
+[profile.dev.package."*"]
+opt-level = 2
