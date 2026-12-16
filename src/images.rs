@@ -20,7 +20,7 @@ pub fn is_image(path: &Path) -> bool {
 /// `![alt](link)`. Links with spaces or parentheses use the `<…>` form CommonMark allows.
 pub fn markdown_image(alt: &str, link: &str) -> String {
     let alt: String = alt.chars().filter(|c| !matches!(c, '[' | ']')).collect();
-    let link = link.replace('<', "%3C").replace('>', "%3E");
+    let link = link.replace('%', "%25").replace('#', "%23").replace('?', "%3F").replace('<', "%3C").replace('>', "%3E");
     if link.contains([' ', '(', ')']) { format!("![{alt}](<{link}>)") } else { format!("![{alt}]({link})") }
 }
 
