@@ -460,8 +460,11 @@ pub fn insert_code_block(text: &mut String, sel: Range<usize>) -> Range<usize> {
     let r = sel_to_bytes(text, &sel);
     let selected = text[r.clone()].trim_end_matches('\n').to_owned();
     let body = if selected.is_empty() { "code".to_owned() } else { selected };
-    let block = format!("```\n{body}\n```");
-    let select = 4..4 + body.len();
+    let longest = body.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+    let fence = "`".repeat((longest + 1).max(3));
+    let block = format!("{fence}\n{body}\n{fence}");
+    let start = fence.len() + 1;
+    let select = start..start + body.len();
     insert_block(text, sel, &block, select)
 }
 
