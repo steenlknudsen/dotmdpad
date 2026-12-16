@@ -1346,7 +1346,7 @@ impl DotMdPadApp {
         let mut wait = |seconds: f64| wake = Some(wake.map_or(seconds, |w: f64| w.min(seconds)));
 
         self.park();
-        let auto_save = self.settings.auto_save;
+        let auto_save = self.settings.auto_save && self.pending.is_none() && !self.allow_close;
         let mut messages: Vec<(bool, String)> = Vec::new();
         let mut reloaded: Vec<(u64, std::ops::Range<usize>)> = Vec::new();
         let Self { tabs, disk, .. } = self;
