@@ -180,7 +180,7 @@ impl DotMdPadApp {
                 closed = true;
             }
             // Keyboard shortcuts typed in this window.
-            self.handle_shortcuts(&ctx);
+            self.handle_child_shortcuts(&ctx);
             let backdrop = egui::Frame::new().fill(ctx.global_style().visuals.panel_fill);
             egui::Panel::top("undocked-bar")
                 .frame(egui::Frame::side_top_panel(&ctx.global_style()).inner_margin(egui::Margin::symmetric(8, 3)))

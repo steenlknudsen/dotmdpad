@@ -21,6 +21,8 @@ pub(super) struct Tab {
     /// The document (a placeholder while this is the active tab, see the module docs).
     pub doc: Document,
     pub selection: Range<usize>,
+    pub scroll_to_cursor: bool,
+    pub highlight_cache: crate::highlight::Cache,
     /// Scroll positions and where the preview's blocks are.
     pub sync: ScrollSync,
     pub md_cache: CommonMarkCache,
@@ -34,6 +36,8 @@ impl Tab {
             uid,
             doc: Document::default(),
             selection: 0..0,
+            scroll_to_cursor: false,
+            highlight_cache: crate::highlight::Cache::default(),
             sync: ScrollSync::default(),
             md_cache: CommonMarkCache::default(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -53,6 +57,8 @@ impl DotMdPadApp {
         let tab = &mut self.tabs[self.active];
         tab.doc = std::mem::take(&mut self.doc);
         tab.selection = self.selection.clone();
+        tab.scroll_to_cursor = std::mem::take(&mut self.scroll_to_cursor);
+        tab.highlight_cache = std::mem::take(&mut self.highlight_cache);
         tab.sync = std::mem::take(&mut self.sync);
         tab.md_cache = std::mem::take(&mut self.md_cache);
         #[cfg(not(target_arch = "wasm32"))]
@@ -66,6 +72,8 @@ impl DotMdPadApp {
         let tab = &mut self.tabs[self.active];
         self.doc = std::mem::take(&mut tab.doc);
         self.selection = tab.selection.clone();
+        self.scroll_to_cursor = std::mem::take(&mut tab.scroll_to_cursor);
+        self.highlight_cache = std::mem::take(&mut tab.highlight_cache);
         self.sync = std::mem::take(&mut tab.sync);
         self.md_cache = std::mem::take(&mut tab.md_cache);
         self.editor_id = editor_id(tab.uid);
@@ -109,9 +117,11 @@ impl DotMdPadApp {
         self.find.key = None;
         self.find.current = None;
         self.last_autoformat = None;
+        self.undo_cache = None;
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.pending_image = None;
+            self.link_picker = None;
         }
         if self.settings.view_mode.shows_editor() {
             ctx.memory_mut(|m| m.request_focus(self.editor_id));
@@ -119,7 +129,7 @@ impl DotMdPadApp {
     }
 
     /// Is the active tab an empty, unchanged new document (which can be reused)?
-    fn active_is_blank(&self) -> bool {
+    pub(super) fn active_is_blank(&self) -> bool {
         self.doc.path.is_none() && self.doc.text.is_empty() && !self.doc.is_dirty()
     }
 
@@ -237,6 +247,7 @@ impl DotMdPadApp {
         self.tabs.remove(self.active);
         self.active = self.active.min(self.tabs.len() - 1);
         self.unpark();
+        self.fix_pair();
         self.after_switch(ctx);
     }
 

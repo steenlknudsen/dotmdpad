@@ -33,19 +33,87 @@ pub fn links(markdown: &str) -> Vec<Link> {
 /// Where the address of the inline link `whole` (`[text](address "title")`) is written.
 fn address_range(markdown: &str, whole: Range<usize>) -> Option<Range<usize>> {
     let source = &markdown[whole.clone()];
-    let open = source.rfind("](")? + 2;
+    // Scan past the link text `[...]` (respecting escapes, code spans and nested brackets)
+    // so a `](...)` inside the link's title does not fool us.
+    let bytes = source.as_bytes();
+    if bytes.first() != Some(&b'[') {
+        return None;
+    }
+    let mut i = 1usize;
+    let mut bracket_depth = 1usize;
+    while i < bytes.len() && bracket_depth > 0 {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'`' => {
+                let tick_start = i;
+                while i < bytes.len() && bytes[i] == b'`' {
+                    i += 1;
+                }
+                let ticks = i - tick_start;
+                let mut found = false;
+                while i < bytes.len() {
+                    if bytes[i] == b'`' {
+                        let close_start = i;
+                        while i < bytes.len() && bytes[i] == b'`' {
+                            i += 1;
+                        }
+                        if i - close_start == ticks {
+                            found = true;
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+                if !found {
+                    i = tick_start + ticks;
+                }
+            }
+            b'[' => {
+                bracket_depth += 1;
+                i += 1;
+            }
+            b']' => {
+                bracket_depth -= 1;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    if bracket_depth != 0 || bytes.get(i) != Some(&b'(') {
+        return None;
+    }
+    let open = i + 1;
     let rest = &source[open..];
     let skipped = rest.len() - rest.trim_start().len();
     let start = open + skipped;
     let rest = &source[start..];
     let len = if let Some(inner) = rest.strip_prefix('<') {
-        inner.find('>')? + 2
+        let mut escaped = false;
+        let mut found = None;
+        for (idx, c) in inner.char_indices() {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '>' {
+                found = Some(idx);
+                break;
+            }
+        }
+        found? + 2
     } else {
-        // Up to white space or the closing parenthesis (balanced ones are part of it).
+        // Up to white space or the closing parenthesis (balanced/escaped ones are part of it).
         let mut depth = 0i32;
+        let mut escaped = false;
         let mut end = rest.len();
         for (i, c) in rest.char_indices() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
             match c {
+                '\\' => escaped = true,
                 '(' => depth += 1,
                 ')' if depth == 0 => {
                     end = i;
@@ -114,11 +182,13 @@ pub fn normalize(path: &Path) -> PathBuf {
     for part in path.components() {
         match part {
             Component::CurDir => {}
-            Component::ParentDir => {
-                if !out.pop() {
-                    out.push("..");
+            Component::ParentDir => match out.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    out.pop();
                 }
-            }
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                None | Some(Component::ParentDir | Component::CurDir) => out.push(".."),
+            },
             other => out.push(other.as_os_str()),
         }
     }
@@ -345,5 +415,16 @@ mod tests {
         assert_eq!(title_of("no heading", Path::new("/x/my-plan.md")), "my-plan");
         assert_eq!(escape_text("a [b] c"), "a \\[b\\] c");
         assert_eq!(line_of("a\nb\nc", 4), 2);
+    }
+
+    #[test]
+    fn normalize_and_address_range_handle_parent_dirs_and_titles() {
+        assert_eq!(normalize(Path::new("../../a.md")), Path::new("../../a.md"));
+        assert_eq!(normalize(Path::new("/../a.md")), Path::new("/a.md"));
+        let md = "[Plan](plan.md \"see [other](x)\") and [a ` b](other.md)";
+        let found = links(md);
+        assert_eq!(found.len(), 2);
+        assert_eq!(&md[found[0].address.clone()], "plan.md");
+        assert_eq!(&md[found[1].address.clone()], "other.md");
     }
 }

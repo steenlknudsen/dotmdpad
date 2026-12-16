@@ -106,8 +106,8 @@ impl DotMdPadApp {
     pub(super) fn history_ui(&mut self, ctx: &egui::Context) {
         let active = self.active_uid();
         let Some(view) = &mut self.history_view else { return };
-        if view.uid != active {
-            self.history_view = None; // another tab is showing
+        if view.uid != active || self.doc.path.as_deref() != Some(view.path.as_path()) {
+            self.history_view = None; // another tab or file is showing
             return;
         }
         let Some(history) = self.disk.history.clone() else { return };
@@ -260,7 +260,8 @@ impl DotMdPadApp {
         if let Some(history) = &self.disk.history
             && let Err(e) = history.record_before_restore(path, &self.doc.text, SystemTime::now())
         {
-            log::warn!("Could not keep the current text before restoring: {e}");
+            self.notify_error(ctx, format!("Could not keep the current text in history before restoring: {e}"));
+            return;
         }
         let len = text.chars().count();
         let sel = self.selection.start.min(len)..self.selection.end.min(len);

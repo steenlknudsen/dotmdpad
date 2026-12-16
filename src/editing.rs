@@ -59,6 +59,8 @@ pub fn toggle_wrap(text: &mut String, sel: Range<usize>, marker: &str, placehold
         if marker == "*" {
             // `*x*` and `***x***` contain italics, `**x**` does not.
             before_run % 2 == 1 && after_run % 2 == 1
+        } else if marker == "`" {
+            before_run == m && after_run == m
         } else {
             before_run >= m && after_run >= m
         }
@@ -70,16 +72,19 @@ pub fn toggle_wrap(text: &mut String, sel: Range<usize>, marker: &str, placehold
         let lead = selected.chars().take_while(|&c| c == marker_char).count();
         let trail = selected.chars().rev().take_while(|&c| c == marker_char).count();
         if removable(lead, trail) {
-            let inner = selected[m..selected.len() - m].to_owned();
-            text.replace_range(r.clone(), &inner);
-            return bytes_to_sel(text, r.start..r.start + inner.len());
+            let inner = &selected[m..selected.len() - m];
+            if !inner.contains(marker) {
+                let inner = inner.to_owned();
+                text.replace_range(r.clone(), &inner);
+                return bytes_to_sel(text, r.start..r.start + inner.len());
+            }
         }
     }
 
     // Case 2: the markers sit just outside the selection.
     let before_run = text[..r.start].chars().rev().take_while(|&c| c == marker_char).count();
     let after_run = text[r.end..].chars().take_while(|&c| c == marker_char).count();
-    if r.start >= m && removable(before_run, after_run) {
+    if r.start >= m && removable(before_run, after_run) && !selected.contains(marker) {
         text.replace_range(r.end..r.end + m, "");
         text.replace_range(r.start - m..r.start, "");
         return bytes_to_sel(text, r.start - m..r.end - m);
@@ -647,5 +652,34 @@ mod tests {
     fn line_col_counts_chars() {
         assert_eq!(line_col("ab\nçd", 4), (2, 2));
         assert_eq!(line_col("", 0), (1, 1));
+    }
+
+    #[test]
+    fn toggle_wrap_preserves_multi_span_and_double_backticks() {
+        let mut t = "**a** and **b**".to_owned();
+        let len = t.len();
+        let r = toggle_wrap(&mut t, 0..len, "**", "bold");
+        assert_eq!(t, "****a** and **b****");
+        assert_eq!(r, 2..17);
+
+        let mut c = "``a ` b``".to_owned();
+        let len = c.len();
+        let r = toggle_wrap(&mut c, 0..len, "`", "code");
+        assert_eq!(c, "```a ` b```");
+        assert_eq!(r, 1..10);
+    }
+
+    #[test]
+    fn toggle_wrap_handles_multibyte_utf8_selections() {
+        let mut t = "éa".to_owned();
+        let r = toggle_wrap(&mut t, 0..2, "*", "italic");
+        assert_eq!(t, "*éa*");
+        assert_eq!(r, 1..3);
+
+        let mut e = "😀 hello".to_owned();
+        let len = e.chars().count();
+        let r = toggle_wrap(&mut e, 0..len, "**", "bold");
+        assert_eq!(e, "**😀 hello**");
+        assert_eq!(r, 2..2 + len);
     }
 }

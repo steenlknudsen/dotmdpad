@@ -9,8 +9,10 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, WIN32_ERROR};
-use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, IPersistFile};
+use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, RPC_E_CHANGED_MODE, WIN32_ERROR};
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize, IPersistFile,
+};
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_WRITE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE, RRF_RT_REG_SZ,
     RegCloseKey, RegCreateKeyExW, RegDeleteKeyValueW, RegDeleteTreeW, RegGetValueW, RegSetValueExW,
@@ -246,17 +248,35 @@ pub fn uninstall(layout: &Layout) -> Result<(), String> {
     let _ = fs::remove_file(&layout.shortcut);
     notify_shell();
 
-    // A running program can't delete itself: when this is the installed copy, a helper removes
-    // the folder a moment after it has quit.
+    // A running program can't delete itself: when this is the installed copy, a helper waits
+    // for this process to exit (even while a confirmation dialog is open) and removes the folder.
     if running_installed(layout) {
         use std::os::windows::process::CommandExt;
+        use std::process::Stdio;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let dir = layout.program_dir.display().to_string();
-        std::process::Command::new("cmd")
-            .raw_arg(format!("/c ping -n 3 127.0.0.1 >nul & rmdir /s /q \"{dir}\""))
+        let system_root = std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
+        let powershell = system_root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+        std::process::Command::new(powershell)
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                "Wait-Process -Id $env:DOTMDPAD_PID -ErrorAction SilentlyContinue; \
+                 for ($i = 0; $i -lt 20 -and (Test-Path -LiteralPath $env:DOTMDPAD_DIR); $i++) { \
+                     Remove-Item -LiteralPath $env:DOTMDPAD_DIR -Recurse -Force -ErrorAction SilentlyContinue; \
+                     if (Test-Path -LiteralPath $env:DOTMDPAD_DIR) { Start-Sleep -Milliseconds 150 } \
+                 }",
+            ])
+            .env("DOTMDPAD_PID", std::process::id().to_string())
+            .env("DOTMDPAD_DIR", layout.program_dir.as_os_str())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .creation_flags(CREATE_NO_WINDOW)
             .spawn()
-            .map_err(|e| format!("Could not remove {dir}: {e}"))?;
+            .map_err(|e| format!("Could not remove {}: {e}", layout.program_dir.display()))?;
     } else if layout.program_dir.exists() {
         fs::remove_dir_all(&layout.program_dir).map_err(|e| {
             format!("Could not remove {}: {e}. If dotMDpad is running from there, close it and try again.", layout.program_dir.display())
@@ -265,14 +285,29 @@ pub fn uninstall(layout: &Layout) -> Result<(), String> {
     Ok(())
 }
 
+struct ComGuard(bool);
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            // SAFETY: paired with a successful `CoInitializeEx` on this thread.
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
 fn create_shortcut(shortcut: &Path, target: &Path, icon: &Path) -> Result<(), String> {
     if let Some(dir) = shortcut.parent() {
         fs::create_dir_all(dir).map_err(|e| format!("Could not create {}: {e}", dir.display()))?;
     }
     let failed = |e: windows::core::Error| format!("Could not create the Start menu shortcut: {}", e.message());
-    // SAFETY: COM calls on interfaces created here; strings outlive the calls.
+    // SAFETY: COM calls on interfaces created here; `_com` drops after all COM interfaces below.
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        if hr.is_err() && hr != RPC_E_CHANGED_MODE {
+            return Err(failed(windows::core::Error::from(hr)));
+        }
+        let _com = ComGuard(hr.is_ok());
         let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).map_err(failed)?;
         link.SetPath(&HSTRING::from(target.as_os_str())).map_err(failed)?;
         link.SetIconLocation(&HSTRING::from(icon.as_os_str()), 0).map_err(failed)?;

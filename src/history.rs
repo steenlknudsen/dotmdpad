@@ -83,19 +83,35 @@ impl History {
         Self { root }
     }
 
+    fn folder_for_key(&self, key: &str) -> PathBuf {
+        let key = if cfg!(windows) { key.to_lowercase() } else { key.to_owned() };
+        self.root.join(format!("{:016x}", fnv1a(&key)))
+    }
+
     /// The folder holding the versions of `doc`.
     fn folder(&self, doc: &Path) -> PathBuf {
-        let path = fs::canonicalize(doc).unwrap_or_else(|_| std::path::absolute(doc).unwrap_or_else(|_| doc.to_path_buf()));
-        let mut key = path.to_string_lossy().into_owned();
-        if cfg!(windows) {
-            key = key.to_lowercase(); // C:\Docs and c:\docs are the same file
+        let path = canonical_preserving_missing(doc);
+        let key = strip_windows_verbatim(&path);
+        self.folder_for_key(&key)
+    }
+
+    fn legacy_folder(&self, doc: &Path) -> PathBuf {
+        let path = canonical_preserving_missing(doc);
+        self.folder_for_key(&path.to_string_lossy())
+    }
+
+    fn existing_folder(&self, doc: &Path) -> PathBuf {
+        let current = self.folder(doc);
+        if current.is_dir() {
+            return current;
         }
-        self.root.join(format!("{:016x}", fnv1a(&key)))
+        let legacy = self.legacy_folder(doc);
+        if legacy.is_dir() { legacy } else { current }
     }
 
     /// Versions of `doc`, newest first.
     pub fn versions(&self, doc: &Path) -> Vec<Version> {
-        let Ok(entries) = fs::read_dir(self.folder(doc)) else { return Vec::new() };
+        let Ok(entries) = fs::read_dir(self.existing_folder(doc)) else { return Vec::new() };
         let mut versions: Vec<Version> = entries
             .flatten()
             .filter_map(|e| {
@@ -121,11 +137,14 @@ impl History {
     }
 
     fn write_version(&self, doc: &Path, text: &str, time: SystemTime, kind: Kind) -> io::Result<()> {
-        let folder = self.folder(doc);
+        let folder = self.existing_folder(doc);
         fs::create_dir_all(&folder)?;
         let label = folder.join("path.txt");
         if !label.exists() {
-            fs::write(&label, doc.to_string_lossy().as_bytes())?;
+            let tmp_label = folder.join(format!("path-{}.tmp", std::process::id()));
+            fs::write(&tmp_label, doc.to_string_lossy().as_bytes())?;
+            let _ = fs::rename(&tmp_label, &label);
+            let _ = fs::remove_file(&tmp_label);
         }
         // Never two versions with the same name: step forward a millisecond if needed.
         let mut ms = millis(time);
@@ -133,7 +152,10 @@ impl History {
         while name(ms).exists() {
             ms += 1;
         }
-        fs::write(name(ms), text)
+        let dest = name(ms);
+        let tmp = folder.join(format!("{ms:013}{}-{}.tmp", kind.suffix(), std::process::id()));
+        fs::write(&tmp, text)?;
+        fs::rename(&tmp, &dest)
     }
 
     /// `doc` was saved with `saved`. `before` is what the file held before (if it existed).
@@ -143,17 +165,21 @@ impl History {
         {
             self.write_version(doc, before, now - Duration::from_millis(1), Kind::Original)?;
         }
+        let mut replace = None;
         if let Some(newest) = self.versions(doc).first() {
             if self.read(newest).is_ok_and(|t| t == saved) {
                 return Ok(());
             }
             let recent = now.duration_since(newest.time).is_ok_and(|age| age < MERGE_WINDOW);
             if recent && newest.kind == Kind::Saved {
-                // Same editing session: the newest version moves forward.
-                fs::remove_file(&newest.file)?;
+                // Same editing session: remove the old file only after the replacement succeeds.
+                replace = Some(newest.file.clone());
             }
         }
         self.write_version(doc, saved, now, Kind::Saved)?;
+        if let Some(old) = replace {
+            let _ = fs::remove_file(old);
+        }
         self.prune(doc)
     }
 
@@ -191,6 +217,39 @@ impl History {
         }
         Ok(())
     }
+}
+
+fn canonical_preserving_missing(path: &Path) -> PathBuf {
+    if let Ok(canonical) = fs::canonicalize(path) {
+        return canonical;
+    }
+    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut suffix = Vec::new();
+    let mut cur = abs.as_path();
+    while !cur.exists() {
+        let Some(name) = cur.file_name() else { break };
+        suffix.push(name.to_os_string());
+        let Some(parent) = cur.parent() else { break };
+        cur = parent;
+    }
+    let mut out = fs::canonicalize(cur).unwrap_or_else(|_| cur.to_path_buf());
+    for part in suffix.into_iter().rev() {
+        out.push(part);
+    }
+    out
+}
+
+fn strip_windows_verbatim(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    if cfg!(windows) {
+        if raw.get(..8).is_some_and(|p| p.eq_ignore_ascii_case(r"\\?\UNC\")) {
+            return format!(r"\\{}", &raw[8..]);
+        }
+        if let Some(rest) = raw.strip_prefix(r"\\?\") {
+            return rest.to_owned();
+        }
+    }
+    raw.into_owned()
 }
 
 /// "Today 14:05", "Yesterday 09:12", "Mon 17 Nov 08:30" or "17 Nov 2025 08:30", in local time.
@@ -328,5 +387,14 @@ mod tests {
         assert!(describe_time(now - Duration::from_secs(86_400), now).starts_with("Yesterday "));
         let long_ago = describe_time(now - Duration::from_secs(400 * 86_400), now);
         assert!(long_ago.chars().filter(char::is_ascii_digit).count() >= 8, "includes the year: {long_ago}");
+    }
+
+    #[test]
+    fn deleted_file_keeps_its_history_and_canonical_parent() {
+        let s = Setup::new("deleted-history");
+        s.history.record_save(&s.doc, Some("v0"), "v1", at(0)).unwrap();
+        assert_eq!(s.texts(), ["v1", "v0"]);
+        fs::remove_file(&s.doc).unwrap();
+        assert_eq!(s.texts(), ["v1", "v0"]);
     }
 }

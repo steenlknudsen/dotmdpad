@@ -14,6 +14,9 @@ use crate::spell::{self, SpellCheck, Speller};
 
 const SUGGESTIONS: usize = 7;
 
+/// Cached spelling marks for the inactive second pane: `((uid, revision, generation), ranges)`.
+pub(super) type OtherTabMarks = ((u64, u64, u64), Vec<Range<usize>>);
+
 #[derive(Default)]
 pub(super) struct Spelling {
     check: Option<SpellCheck>,
@@ -27,11 +30,13 @@ pub(super) struct Spelling {
     /// Bumped whenever the dictionaries or allowed words change.
     generation: u64,
     /// (tab, revision, generation) that `ranges` were worked out for.
-    key: Option<(u64, u64, u64)>,
+    pub(super) key: Option<(u64, u64, u64)>,
     /// Misspelled words in the active document (character ranges).
     ranges: Vec<Range<usize>>,
-    /// The misspelled word that was right-clicked.
-    menu: Option<(u64, Range<usize>, String)>,
+    /// Second-pane cache so split-document `pair` mode doesn't re-check both documents every frame.
+    pub(super) other: Option<OtherTabMarks>,
+    /// The misspelled word that was right-clicked: (uid, revision, range, word).
+    pub(super) menu: Option<(u64, u64, Range<usize>, String)>,
     suggestions: HashMap<String, Vec<String>>,
     suggesting: Option<(String, Receiver<Vec<String>>)>,
     pub show_words: bool,
@@ -208,6 +213,18 @@ impl DotMdPadApp {
         if self.spelling.key == Some(key) {
             return;
         }
+        if self.spelling.other.as_ref().is_some_and(|(k, _)| *k == key)
+            && let Some((other_key, other_ranges)) = self.spelling.other.take()
+        {
+            if let Some(prev_key) = self.spelling.key.replace(other_key) {
+                self.spelling.other = Some((prev_key, std::mem::take(&mut self.spelling.ranges)));
+            }
+            self.spelling.ranges = other_ranges;
+            return;
+        }
+        if let Some(prev_key) = self.spelling.key.take() {
+            self.spelling.other = Some((prev_key, std::mem::take(&mut self.spelling.ranges)));
+        }
         let bytes = check.misspelled(&self.doc.text);
         // Byte ranges to character ranges, in one pass.
         let mut chars = Vec::with_capacity(bytes.len());
@@ -300,12 +317,13 @@ impl DotMdPadApp {
             && let Some(pos) = out.response.interact_pointer_pos()
         {
             let at = galley.cursor_from_pos(pos - origin).index.0;
+            let rev = self.doc.revision;
             self.spelling.menu = self.spelling.ranges.iter().find(|r| r.start <= at && at <= r.end).map(|r| {
                 let start = crate::editing::char_to_byte(&self.doc.text, r.start);
                 let end = crate::editing::char_to_byte(&self.doc.text, r.end);
-                (uid, r.clone(), self.doc.text[start..end].to_owned())
+                (uid, rev, r.clone(), self.doc.text[start..end].to_owned())
             });
-            if let Some((_, _, word)) = &self.spelling.menu {
+            if let Some((_, _, _, word)) = &self.spelling.menu {
                 self.start_suggestions(ui.ctx(), word.clone());
             }
         }
@@ -328,8 +346,17 @@ impl DotMdPadApp {
     /// The right-click menu for a misspelled word (call with the editor's response).
     pub(super) fn spelling_menu(&mut self, ctx: &egui::Context, response: &egui::Response) {
         // Only in the editor of the document it was opened in (two can be on screen).
-        let Some((uid, range, word)) = self.spelling.menu.clone() else { return };
+        let Some((uid, revision, range, word)) = self.spelling.menu.clone() else { return };
         if uid != self.tabs[self.active].uid {
+            return;
+        }
+        let current_slice = {
+            let start = crate::editing::char_to_byte(&self.doc.text, range.start);
+            let end = crate::editing::char_to_byte(&self.doc.text, range.end);
+            self.doc.text.get(start..end)
+        };
+        if revision != self.doc.revision || current_slice != Some(word.as_str()) {
+            self.spelling.menu = None;
             return;
         }
         let mut chosen: Option<String> = None;

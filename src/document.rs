@@ -36,7 +36,7 @@ pub struct Document {
     pub revision: u64,
     /// The file used Windows (CRLF) line endings; they are restored when saving.
     pub crlf: bool,
-    saved_text: String,
+    saved_text: Option<String>,
     dirty: bool,
 }
 
@@ -49,7 +49,7 @@ impl Default for Document {
 impl Document {
     pub fn new_untitled(text: String) -> Self {
         Self {
-            saved_text: text.clone(),
+            saved_text: Some(text.clone()),
             text,
             path: None,
             name: UNTITLED.to_owned(),
@@ -77,12 +77,18 @@ impl Document {
     /// Call after `text` was modified.
     pub fn mark_changed(&mut self) {
         self.revision += 1;
-        self.dirty = self.text != self.saved_text;
+        self.dirty = self.saved_text.as_ref() != Some(&self.text);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn mark_unsaved(&mut self) {
+        self.saved_text = None;
+        self.dirty = true;
     }
 
     /// Call after the document was successfully written somewhere.
     pub fn mark_saved(&mut self) {
-        self.saved_text.clone_from(&self.text);
+        self.saved_text.get_or_insert_with(String::new).clone_from(&self.text);
         self.dirty = false;
     }
 
@@ -93,15 +99,15 @@ impl Document {
     /// The text as it was last saved (or loaded).
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))] // the web version doesn't watch files
     pub fn saved_text(&self) -> &str {
-        &self.saved_text
+        self.saved_text.as_deref().unwrap_or_default()
     }
 
     /// The file on disk now holds `text` (e.g. changed by another program, or deleted when
     /// `text` is empty). The document is unsaved if it differs.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub fn set_saved_text(&mut self, text: String) {
-        self.saved_text = text;
-        self.dirty = self.text != self.saved_text;
+        self.dirty = self.text != text;
+        self.saved_text = Some(text);
     }
 
     /// A name without the extension, used as the default title for exports.
@@ -117,10 +123,14 @@ pub fn decode_text(bytes: &[u8]) -> String {
         return String::from_utf8_lossy(rest).into_owned();
     }
     let utf16 = |rest: &[u8], le: bool| -> String {
-        let units: Vec<u16> = rest
-            .chunks_exact(2)
-            .map(|c| if le { u16::from_le_bytes([c[0], c[1]]) } else { u16::from_be_bytes([c[0], c[1]]) })
+        let (pairs, rem) = rest.as_chunks::<2>();
+        let mut units: Vec<u16> = pairs
+            .iter()
+            .map(|c| if le { u16::from_le_bytes(*c) } else { u16::from_be_bytes(*c) })
             .collect();
+        if !rem.is_empty() {
+            units.push(0xFFFD);
+        }
         String::from_utf16_lossy(&units)
     };
     if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
@@ -132,10 +142,13 @@ pub fn decode_text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
-/// Convert CRLF line endings to LF so the editor and cursor math stay simple.
+/// Convert CRLF (and standalone CR) line endings to LF so the editor and cursor math stay simple.
 /// Returns the text and whether CRLF was found.
 pub fn normalize_newlines(text: String) -> (String, bool) {
-    if text.contains("\r\n") { (text.replace("\r\n", "\n"), true) } else { (text, false) }
+    let has_crlf = text.contains("\r\n");
+    let text = if has_crlf { text.replace("\r\n", "\n") } else { text };
+    let text = if text.contains('\r') { text.replace('\r', "\n") } else { text };
+    (text, has_crlf)
 }
 
 #[cfg(test)]
@@ -186,7 +199,9 @@ mod tests {
     fn decodes_boms_and_newlines() {
         assert_eq!(decode_text(b"\xEF\xBB\xBFhi"), "hi");
         assert_eq!(decode_text(&[0xFF, 0xFE, b'h', 0, b'i', 0]), "hi");
+        assert_eq!(decode_text(&[0xFF, 0xFE, b'a', 0, b'z']), "a\u{FFFD}");
         assert_eq!(normalize_newlines("a\r\nb".into()), ("a\nb".into(), true));
+        assert_eq!(normalize_newlines("a\rb".into()), ("a\nb".into(), false));
     }
 
     #[test]

@@ -462,7 +462,7 @@ impl DotMdPadApp {
                     }
                     let from = workspace::char_offset(&self.doc.text, line, start);
                     let to = workspace::char_offset(&self.doc.text, line, end);
-                    self.select_in_editor(ctx, from..to, false);
+                    self.select_in_editor(ctx, from..to, true);
                     self.toast = None; // not "Opened …" for every click
                 }
             }
@@ -523,27 +523,48 @@ impl DotMdPadApp {
                 if new == target {
                     return Ok(());
                 }
-                // Changing only upper/lower case is fine on Windows and macOS (same file).
-                let same_file = new.to_string_lossy().to_lowercase() == target.to_string_lossy().to_lowercase();
-                if new.exists() && !same_file {
-                    return Err(format!("“{name}” already exists"));
+                let moved = self.paths_for_move(target, &new);
+                if let Err(e) = self.prepare_recovery_for_move(&moved) {
+                    self.refresh_moved_recovery_copies(ctx);
+                    return Err(format!("Could not protect unsaved changes before renaming: {e}"));
                 }
-                std::fs::rename(target, &new).map_err(|e| format!("Could not rename: {e}"))?;
-                self.paths_moved(target, &new);
+                if let Err(e) = rename_without_replacing(target, &new) {
+                    self.refresh_moved_recovery_copies(ctx);
+                    return Err(if e.kind() == std::io::ErrorKind::AlreadyExists {
+                        format!("“{name}” already exists")
+                    } else {
+                        format!("Could not rename: {e}")
+                    });
+                }
+                self.paths_moved(&moved);
                 self.update_links_after_move(ctx, target, &new);
+                self.refresh_moved_recovery_copies(ctx);
                 self.scan_folder(ctx);
             }
         }
         Ok(())
     }
 
+    pub(super) fn paths_for_move(&self, from: &Path, to: &Path) -> HashMap<PathBuf, PathBuf> {
+        let canonical_from = std::fs::canonicalize(from).ok();
+        self.tab_docs()
+            .filter_map(|doc| doc.path.as_ref())
+            .chain(&self.settings.recent_files)
+            .chain(&self.closed_files)
+            .filter_map(|path| {
+                // Check ancestors while the source still exists, preserving the descendant's filename.
+                let ancestor = matched_ancestor(path, from, canonical_from.as_deref())?;
+                let destination = workspace::moved_path(path, ancestor, to)?;
+                Some((path.clone(), destination))
+            })
+            .collect()
+    }
+
     /// Point open tabs (and the recent files) at the new place of a renamed file or folder.
-    fn paths_moved(&mut self, from: &Path, to: &Path) {
+    fn paths_moved(&mut self, moved: &HashMap<PathBuf, PathBuf>) {
         let update = |doc: &mut crate::document::Document, disk: &mut super::disk::DocDisk| {
-            if let Some(new) = doc.path.as_deref().and_then(|p| workspace::moved_path(p, from, to)) {
-                doc.name = file_name_of(&new);
-                disk.remember(Some(&new));
-                doc.path = Some(new);
+            if let Some(new) = doc.path.as_deref().and_then(|p| moved.get(p)) {
+                disk.path_moved(doc, new.clone());
             }
         };
         update(&mut self.doc, &mut self.disk.doc);
@@ -553,8 +574,8 @@ impl DotMdPadApp {
             }
         }
         for path in self.settings.recent_files.iter_mut().chain(self.closed_files.iter_mut()) {
-            if let Some(new) = workspace::moved_path(path, from, to) {
-                *path = new;
+            if let Some(new) = moved.get(path) {
+                path.clone_from(new);
             }
         }
     }
@@ -562,17 +583,22 @@ impl DotMdPadApp {
     /// Move a file or folder to the Recycle Bin, closing the tabs that show it (unless they
     /// have unsaved changes: those stay open, and saving brings the file back).
     pub(super) fn delete_path(&mut self, ctx: &egui::Context, path: &Path) {
+        let canonical = std::fs::canonicalize(path).ok();
+        let close: Vec<u64> = self
+            .tab_docs()
+            .zip(self.tabs.iter().map(|t| t.uid))
+            .filter(|(d, _)| {
+                !d.is_dirty()
+                    && d.path
+                        .as_deref()
+                        .is_some_and(|p| matched_ancestor(p, path, canonical.as_deref()).is_some())
+            })
+            .map(|(_, uid)| uid)
+            .collect();
         if let Err(e) = move_to_trash(path) {
             self.notify_error(ctx, format!("Could not delete “{}”: {e}", file_name_of(path)));
             return;
         }
-        let inside = |p: &Path| p.starts_with(path);
-        let close: Vec<u64> = self
-            .tab_docs()
-            .zip(self.tabs.iter().map(|t| t.uid))
-            .filter(|(d, _)| !d.is_dirty() && d.path.as_deref().is_some_and(inside))
-            .map(|(_, uid)| uid)
-            .collect();
         let active = self.active_uid();
         let show = (!close.contains(&active)).then_some(active);
         self.close_tabs(ctx, close, show);
@@ -868,6 +894,46 @@ fn item_menu(ui: &mut Ui, path: &Path, commands: &mut Vec<Command>) {
 }
 
 
+fn matched_ancestor<'a>(path: &'a Path, target: &'a Path, canonical_target: Option<&Path>) -> Option<&'a Path> {
+    if path.starts_with(target) {
+        return Some(target);
+    }
+    let canonical_target = canonical_target?;
+    path.ancestors().find(|ancestor| std::fs::canonicalize(ancestor).ok().as_deref() == Some(canonical_target))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn rename_without_replacing(from: &Path, to: &Path) -> std::io::Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+
+    renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE).map_err(Into::into)
+}
+
+#[cfg(windows)]
+fn rename_without_replacing(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt as _;
+    use windows::Win32::Storage::FileSystem::{MOVE_FILE_FLAGS, MoveFileExW};
+    use windows::core::PCWSTR;
+
+    let wide = |path: &Path| -> std::io::Result<Vec<u16>> {
+        let mut path: Vec<_> = std::path::absolute(path)?.as_os_str().encode_wide().collect();
+        if path.contains(&0) {
+            return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
+        }
+        path.push(0);
+        Ok(path)
+    };
+    let (from, to) = (wide(from)?, wide(to)?);
+    // SAFETY: Both pointers refer to live, NUL-terminated UTF-16 path buffers.
+    unsafe { MoveFileExW(PCWSTR(from.as_ptr()), PCWSTR(to.as_ptr()), MOVE_FILE_FLAGS(0)) }
+        .map_err(|e| std::io::Error::from_raw_os_error(e.code().0 & 0xffff))
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+fn rename_without_replacing(_from: &Path, _to: &Path) -> std::io::Result<()> {
+    Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+}
+
 /// Move to the Recycle Bin / Trash. Tests delete for real, so they don't fill the user's bin.
 #[cfg(not(test))]
 fn move_to_trash(path: &Path) -> Result<(), String> {
@@ -877,4 +943,22 @@ fn move_to_trash(path: &Path) -> Result<(), String> {
 #[cfg(test)]
 fn move_to_trash(path: &Path) -> Result<(), String> {
     if path.is_dir() { std::fs::remove_dir_all(path) } else { std::fs::remove_file(path) }.map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+#[test]
+fn rename_without_replacing_preserves_an_occupied_destination() {
+    let dir = tempfile::tempdir().unwrap();
+    let from = dir.path().join("from.md");
+    let to = dir.path().join("to.md");
+    std::fs::write(&from, "source").unwrap();
+    std::fs::write(&to, "destination").unwrap();
+
+    assert_eq!(rename_without_replacing(&from, &to).unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(std::fs::read_to_string(&from).unwrap(), "source");
+    assert_eq!(std::fs::read_to_string(&to).unwrap(), "destination");
+    std::fs::remove_file(&to).unwrap();
+    rename_without_replacing(&from, &to).unwrap();
+    assert!(!from.exists());
+    assert_eq!(std::fs::read_to_string(&to).unwrap(), "source");
 }

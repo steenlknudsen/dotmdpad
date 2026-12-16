@@ -296,21 +296,47 @@ impl DotMdPadApp {
                 doc.path.as_deref().is_some_and(|p| links::same_file(p, &file))
             });
             if let Some(i) = open {
-                let doc = if i == self.active { &mut self.doc } else { &mut self.tabs[i].doc };
+                let (uid, doc, disk, selection) = if i == self.active {
+                    (self.tabs[i].uid, &mut self.doc, &mut self.disk.doc, &mut self.selection)
+                } else {
+                    let tab = &mut self.tabs[i];
+                    (tab.uid, &mut tab.doc, &mut tab.disk, &mut tab.selection)
+                };
                 if let Some((text, _)) = links::retarget(&doc.text, &dir, from, to) {
-                    doc.text = text;
-                    doc.mark_changed();
+                    disk.retargeted_links(doc, text);
+                    let len = doc.text.chars().count();
+                    if selection.end > len {
+                        *selection = selection.start.min(len)..len;
+                        let id = super::tabs::editor_id(uid);
+                        if let Some(mut state) = egui::text_edit::TextEditState::load(ctx, id) {
+                            state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                                egui::text::CCursor::new(selection.start),
+                                egui::text::CCursor::new(selection.end),
+                            )));
+                            state.store(ctx, id);
+                        }
+                    }
+                    if i == self.active {
+                        self.md_cache = egui_commonmark::CommonMarkCache::default();
+                    }
                     changed_files += 1;
                 }
                 continue;
             }
-            let Ok(bytes) = std::fs::read(&file) else { continue };
+            let Ok((bytes, identity)) = super::disk::read_document_file(&file) else {
+                self.notify_error(ctx, format!("Could not read {} to update its links", super::file_name_of(&file)));
+                continue;
+            };
             let mut doc = crate::document::Document::from_bytes(String::new(), Some(file.clone()), &bytes);
             if let Some((text, _)) = links::retarget(&doc.text, &dir, from, to) {
                 doc.text = text;
-                match super::disk::write_file(self.disk.history.as_ref(), &file, &doc) {
-                    Ok(()) => changed_files += 1,
-                    Err(e) => self.notify_error(ctx, format!("Could not update the links in {}: {e}", super::file_name_of(&file))),
+                match super::disk::write_file_if_unchanged(self.disk.history.as_ref(), &file, &doc, &bytes, identity) {
+                    Ok(true) => changed_files += 1,
+                    Ok(false) => self.notify_error(
+                        ctx,
+                        format!("Skipped updating links in {} because it changed on disk", super::file_name_of(&file)),
+                    ),
+                    Err(e) => self.notify_error(ctx, e),
                 }
             }
         }

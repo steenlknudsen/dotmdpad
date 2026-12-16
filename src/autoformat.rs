@@ -84,7 +84,7 @@ pub fn looks_like_markdown(text: &str) -> bool {
 fn clean_line(line: &str) -> String {
     let mut s: String = line
         .chars()
-        .filter(|c| !matches!(c, '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{FEFF}'))
+        .filter(|c| !matches!(c, '\u{200B}' | '\u{FEFF}'))
         .map(|c| if matches!(c, '\u{00A0}' | '\u{2007}' | '\u{202F}') { ' ' } else { c })
         .collect();
     let trimmed_len = s.trim_end().len();
@@ -217,11 +217,6 @@ fn fence_of(line: &str) -> Option<(char, usize)> {
 // Inline: links and e-mail addresses
 // ---------------------------------------------------------------------------
 
-/// Spans that must not be touched: code, existing links/images and autolinks/HTML tags.
-static PROTECTED: LazyLock<Regex> = LazyLock::new(|| {
-    // Code spans: `x`, or ``x `y` z`` (the regex crate has no back-references).
-    Regex::new(r"``(?:[^`]|`[^`])+``|`[^`]+`|!?\[[^\]]*\]\([^)]*\)|<[^<>\s]+>").expect("valid regex")
-});
 static LINKISH: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?P<url>\b(?:https?://|www\.)[^\s<>\[\]]+)|(?P<email>\b[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}\b)",
@@ -256,18 +251,25 @@ fn link_gap(text: &str, report: &mut Report) -> String {
         }
         if let Some(url) = caps.name("url") {
             let trimmed = trim_url(url.as_str());
-            if trimmed.len() <= 7 {
+            if trimmed.len() <= 7 || trimmed.eq_ignore_ascii_case("https://") || trimmed.eq_ignore_ascii_case("http://") {
                 continue;
             }
             out.push_str(&text[last..url.start()]);
             if trimmed.starts_with("www.") {
-                out.push_str(&format!("[{trimmed}](https://{trimmed})"));
+                if trimmed.matches('(').count() == trimmed.matches(')').count() {
+                    out.push_str(&format!("[{trimmed}](https://{trimmed})"));
+                } else {
+                    out.push_str(&format!("[{trimmed}](<https://{trimmed}>)"));
+                }
             } else {
                 out.push_str(&format!("<{trimmed}>"));
             }
             last = url.start() + trimmed.len();
             report.links += 1;
         } else if let Some(email) = caps.name("email") {
+            if email.start() >= 7 && text.as_bytes()[email.start() - 7..email.start()].eq_ignore_ascii_case(b"mailto:") {
+                continue;
+            }
             out.push_str(&text[last..email.start()]);
             out.push_str(&format!("<{}>", email.as_str()));
             last = email.end();
@@ -278,14 +280,181 @@ fn link_gap(text: &str, report: &mut Report) -> String {
     out
 }
 
+struct InlineDelimiters {
+    failed_ticks: u64,
+    failed_long_ticks: std::collections::HashSet<usize>,
+    link_ends: std::collections::HashMap<usize, usize>,
+}
+
+impl InlineDelimiters {
+    fn new(bytes: &[u8]) -> Self {
+        let mut me = Self {
+            failed_ticks: 0,
+            failed_long_ticks: std::collections::HashSet::new(),
+            link_ends: std::collections::HashMap::new(),
+        };
+        if !bytes.contains(&b'[') {
+            return me;
+        }
+        // Single linear pass to match `[` -> `]` (skipping backticks & escapes) and `(` -> `)`.
+        let mut brackets: Vec<usize> = Vec::new();
+        let mut bracket_close: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+        let mut parens: Vec<usize> = Vec::new();
+        let mut paren_close: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+
+        let mut i = 0;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\\' if bytes.get(i + 1).is_some_and(u8::is_ascii_punctuation) => i += 2,
+                b'\\' => i += 1,
+                b'`' => {
+                    if let Some(end) = me.skip_backtick(bytes, i) {
+                        i = end;
+                    } else {
+                        i = advance_backticks(bytes, i);
+                    }
+                }
+                b'!' if bytes.get(i + 1) == Some(&b'[') => {
+                    brackets.push(i);
+                    i += 2;
+                }
+                b'[' => {
+                    brackets.push(i);
+                    i += 1;
+                }
+                b']' => {
+                    if let Some(open) = brackets.pop() {
+                        bracket_close.insert(open, i);
+                    }
+                    i += 1;
+                }
+                _ => i += 1,
+            }
+        }
+
+        // Now match `(` -> `)` in a single pass (skipping backslash escapes).
+        let mut j = 0;
+        while j < bytes.len() {
+            match bytes[j] {
+                b'\\' if bytes.get(j + 1).is_some_and(u8::is_ascii_punctuation) => j += 2,
+                b'\\' => j += 1,
+                b'(' => {
+                    parens.push(j);
+                    j += 1;
+                }
+                b')' => {
+                    if let Some(open) = parens.pop() {
+                        paren_close.insert(open, j + 1);
+                    }
+                    j += 1;
+                }
+                _ => j += 1,
+            }
+        }
+
+        for (open, close_bracket) in bracket_close {
+            let paren_start = close_bracket + 1;
+            if bytes.get(paren_start) == Some(&b'(')
+                && let Some(&end) = paren_close.get(&paren_start)
+            {
+                me.link_ends.insert(open, end);
+            }
+        }
+        // Reset forward-only backtick miss caches so `inline` can match earlier closed spans
+        // before hitting any trailing unclosed backtick run.
+        me.failed_ticks = 0;
+        me.failed_long_ticks.clear();
+        me
+    }
+
+    fn skip_backtick(&mut self, bytes: &[u8], start: usize) -> Option<usize> {
+        let mut i = start;
+        while i < bytes.len() && bytes[i] == b'`' {
+            i += 1;
+        }
+        let ticks = i - start;
+        if ticks <= 64 {
+            if (self.failed_ticks & (1u64 << (ticks - 1))) != 0 {
+                return None;
+            }
+        } else if self.failed_long_ticks.contains(&ticks) {
+            return None;
+        }
+        while i < bytes.len() {
+            if bytes[i] == b'`' {
+                let end = i;
+                while i < bytes.len() && bytes[i] == b'`' {
+                    i += 1;
+                }
+                if i - end == ticks {
+                    return Some(i);
+                }
+            } else {
+                i += 1;
+            }
+        }
+        if ticks <= 64 {
+            self.failed_ticks |= 1u64 << (ticks - 1);
+        } else {
+            self.failed_long_ticks.insert(ticks);
+        }
+        None
+    }
+}
+
+fn advance_backticks(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && bytes[i] == b'`' {
+        i += 1;
+    }
+    i
+}
+
+fn skip_autolink(text: &str, start: usize) -> Option<usize> {
+    let rest = text.get(start + 1..)?;
+    let end = rest.find('>')?;
+    let inner = &rest[..end];
+    (!inner.is_empty() && !inner.chars().any(char::is_whitespace) && !inner.contains('<'))
+        .then_some(start + 1 + end + 1)
+}
+
 /// Make bare URLs and e-mail addresses clickable, leaving code and existing links alone.
 fn inline(text: &str, report: &mut Report) -> String {
+    let bytes = text.as_bytes();
+    if !bytes.iter().any(|&b| matches!(b, b'`' | b'[' | b'<')) {
+        return link_gap(text, report);
+    }
+    let mut delims = InlineDelimiters::new(bytes);
     let mut out = String::with_capacity(text.len() + 16);
     let mut last = 0;
-    for m in PROTECTED.find_iter(text) {
-        out.push_str(&link_gap(&text[last..m.start()], report));
-        out.push_str(m.as_str());
-        last = m.end();
+    let mut i = 0;
+    while i < bytes.len() {
+        let protected_end = match bytes[i] {
+            b'\\' if bytes.get(i + 1).is_some_and(u8::is_ascii_punctuation) => {
+                i += 2;
+                continue;
+            }
+            b'`' => {
+                if let Some(end) = delims.skip_backtick(bytes, i) {
+                    Some(end)
+                } else {
+                    i = advance_backticks(bytes, i);
+                    continue;
+                }
+            }
+            b'!' if bytes.get(i + 1) == Some(&b'[') => delims.link_ends.get(&i).copied(),
+            b'[' => delims.link_ends.get(&i).copied(),
+            b'<' => skip_autolink(text, i),
+            _ => None,
+        };
+        if let Some(end) = protected_end {
+            out.push_str(&link_gap(&text[last..i], report));
+            out.push_str(&text[i..end]);
+            last = end;
+            i = end;
+        } else {
+            let ch_len = text[i..].chars().next().map_or(1, char::len_utf8);
+            i += ch_len;
+        }
     }
     out.push_str(&link_gap(&text[last..], report));
     out
@@ -412,14 +581,21 @@ fn table_rows(lines: &[String]) -> Option<Vec<Vec<String>>> {
         }
     }
     // Pipe separated without a header separator row.
-    let separator = |l: &str| {
-        let t = l.trim().trim_matches('|');
-        !t.is_empty() && t.split('|').all(|c| {
-            let c = c.trim();
-            c.len() >= 3 && c.trim_matches(':').chars().all(|x| x == '-')
-        })
+    let is_pipe_separator = |l: &str| {
+        let t = l.trim();
+        let t = t.strip_prefix('|').unwrap_or(t);
+        let t = t.strip_suffix('|').unwrap_or(t);
+        let mut cells = t.split('|').peekable();
+        cells.peek().is_some()
+            && !t.trim().is_empty()
+            && cells.all(|c| {
+                let c = c.trim();
+                let mid = c.strip_prefix(':').unwrap_or(c);
+                let mid = mid.strip_suffix(':').unwrap_or(mid);
+                !mid.is_empty() && mid.chars().all(|x| x == '-')
+            })
     };
-    if lines.iter().all(|l| l.trim().contains('|')) && !lines.iter().any(|l| separator(l)) {
+    if lines.iter().all(|l| l.trim().contains('|')) && !lines.iter().any(|l| is_pipe_separator(l)) {
         let rows: Vec<Vec<String>> = lines
             .iter()
             .map(|l| {
@@ -601,7 +777,7 @@ impl Formatter {
         self.push(Kind::Paragraph, text_lines.join("\n"));
     }
 
-    fn block(&mut self, lines: &[String], index: usize, next: Option<&Block>) {
+    fn block(&mut self, mut lines: &[String], index: usize, next: Option<&Block>) {
         // Trailing tabs only matter as empty table cells.
         if lines.iter().any(|l| l.ends_with('\t'))
             && table_rows(lines).is_none()
@@ -610,25 +786,33 @@ impl Formatter {
             let trimmed: Vec<String> = lines.iter().map(|l| l.trim_end_matches('\t').trim_end().to_owned()).collect();
             return self.block(&trimmed, index, next);
         }
+
+        while indent_width(&lines[0]) < 4
+            && lines[0].trim_start().starts_with('#')
+            && lines[0].trim_start().trim_start_matches('#').starts_with(' ')
+        {
+            let heading = inline(&lines[0], &mut self.report);
+            self.push(Kind::Heading, heading);
+            let Some(rest) = lines.get(1..) else { return };
+            if rest.is_empty() {
+                return;
+            }
+            lines = rest;
+        }
+
         let original = lines.join("\n");
         let first_trim = lines[0].trim_start();
+        let unindented = indent_width(&lines[0]) < 4;
 
-        // Already Markdown: headings, quotes, HTML, tables with a separator row.
-        if first_trim.starts_with('#') && first_trim.trim_start_matches('#').starts_with(' ') {
-            let mut rest = lines.to_vec();
-            let heading = inline(&rest.remove(0), &mut self.report);
-            self.push(Kind::Heading, heading);
-            if !rest.is_empty() {
-                self.block(&rest, index + 1, next);
-            }
-            return;
-        }
-        if first_trim.starts_with('>') {
+        // Already Markdown: quotes, HTML, pipe tables with a separator row.
+        if unindented && first_trim.starts_with('>') {
             let quoted = lines.iter().map(|l| inline(l, &mut self.report)).collect::<Vec<_>>().join("\n");
             self.push(Kind::Other, quoted);
             return;
         }
-        if first_trim.starts_with('<') || (lines.len() >= 2 && lines.iter().all(|l| l.trim_start().starts_with('|')) && table_rows(lines).is_none()) {
+        if (unindented && first_trim.starts_with('<'))
+            || (lines.len() >= 2 && lines.iter().all(|l| l.contains('|')) && table_rows(lines).is_none())
+        {
             self.push(Kind::Other, original);
             return;
         }
@@ -727,7 +911,7 @@ impl Formatter {
         if lines.len() == 1 && next.is_some() {
             let item = parse_item(&lines[0], false);
             let numbered_loose_list = item.as_ref().is_some_and(|i| match i.marker {
-                Marker::Number(n) => next_is_list_continuation(n),
+                Marker::Number(n) => self.last_kind() == Some(Kind::List) || next_is_list_continuation(n),
                 _ => true, // bullets / tasks are never headings
             });
             if !numbered_loose_list
@@ -845,9 +1029,21 @@ pub fn autoformat(input: &str) -> (String, Report) {
 /// document, so its titles become `##` sections instead.
 pub fn autoformat_part(input: &str, may_have_title: bool) -> (String, Report) {
     let normalized = input.replace("\r\n", "\n").replace('\r', "\n");
-    let lines: Vec<String> = normalized.split('\n').map(clean_line).collect();
-    let has_title = !may_have_title || lines.iter().any(|l| l.starts_with("# "));
-    let blocks = split_blocks(&lines);
+    let trailing_newline = normalized.ends_with('\n');
+    let body = if trailing_newline { &normalized[..normalized.len() - 1] } else { &normalized };
+    let raw_lines: Vec<String> = body.split('\n').map(str::to_owned).collect();
+    let mut blocks = split_blocks(&raw_lines);
+    for block in &mut blocks {
+        if let Block::Lines(lines) = block {
+            for line in lines {
+                *line = clean_line(line);
+            }
+        }
+    }
+    let has_title = !may_have_title
+        || blocks
+            .iter()
+            .any(|b| matches!(b, Block::Lines(lines) if lines.iter().any(|l| l.starts_with("# "))));
 
     let mut f = Formatter { report: Report::default(), has_title, out: Vec::new() };
     for (i, block) in blocks.iter().enumerate() {
@@ -859,7 +1055,6 @@ pub fn autoformat_part(input: &str, may_have_title: bool) -> (String, Report) {
 
     let mut out = f.out.into_iter().map(|(_, s)| s).collect::<Vec<_>>().join("\n\n");
     let leading_ws = &normalized[..normalized.len() - normalized.trim_start_matches('\n').len()];
-    let trailing_newline = normalized.ends_with('\n');
     if trailing_newline && !out.is_empty() {
         out.push('\n');
     }

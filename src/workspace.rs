@@ -195,14 +195,21 @@ pub fn best_matches<'a, T>(query: &str, candidates: &'a [(String, T)], max: usiz
 // Find in Folder
 // ---------------------------------------------------------------------------
 
-/// A match: line and character columns (0-based), and the line's text.
+/// A match: line and character columns (0-based), and a bounded slice of the line's text.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Hit {
     pub line: usize,
     pub start: usize,
     pub end: usize,
     pub text: String,
+    /// Character column in the original line where `text` begins (0 when the full line is kept).
+    pub text_start: usize,
 }
+
+const MAX_HIT_LINE_BYTES: usize = 512;
+const HIT_CONTEXT_BEFORE: usize = 32;
+const HIT_CONTEXT_AFTER: usize = 81;
+const MAX_HIT_CHARS: usize = 2048;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct FileHits {
@@ -229,33 +236,43 @@ pub fn search(
     max_hits: usize,
 ) -> SearchResult {
     let mut result = SearchResult::default();
-    if query.is_empty() {
+    if query.is_empty() || max_hits == 0 {
         return result;
     }
     for path in files {
         if cancel.load(Ordering::Relaxed) {
             break;
         }
-        let text = match open.get(path) {
-            Some(text) => text.clone(),
+        let owned;
+        let text: &str = match open.get(path) {
+            Some(text) => {
+                if text.len() as u64 > MAX_SEARCH_BYTES {
+                    continue;
+                }
+                text.as_str()
+            }
             None => {
                 if std::fs::metadata(path).map_or(true, |m| m.len() > MAX_SEARCH_BYTES) {
                     continue;
                 }
                 let Ok(bytes) = std::fs::read(path) else { continue };
-                crate::document::decode_text(&bytes)
+                owned = crate::document::decode_text(&bytes);
+                &owned
             }
         };
         let mut hits = Vec::new();
         for (line_no, line) in text.lines().enumerate() {
-            for m in crate::find::find_all(line, query, case_sensitive) {
-                hits.push(Hit { line: line_no, start: m.start, end: m.end, text: line.to_owned() });
-                result.total += 1;
-                if result.total >= max_hits {
-                    result.truncated = true;
-                    break;
-                }
+            let mut matches = crate::find::find_all(line, query, case_sensitive);
+            if matches.is_empty() {
+                continue;
             }
+            let remaining = max_hits - result.total;
+            if matches.len() >= remaining {
+                matches.truncate(remaining);
+                result.truncated = true;
+            }
+            result.total += matches.len();
+            hits.extend(hits_for_line(line_no, line, &matches));
             if result.truncated {
                 break;
             }
@@ -270,17 +287,84 @@ pub fn search(
     result
 }
 
+/// Build `Hit`s for all `matches` on `line`, slicing bounded context windows on very long lines
+/// in a single pass so multi-megabyte lines never allocate `matches.len() * line.len()`.
+fn hits_for_line(line_no: usize, line: &str, matches: &[std::ops::Range<usize>]) -> Vec<Hit> {
+    if line.len() <= MAX_HIT_LINE_BYTES {
+        return matches
+            .iter()
+            .map(|m| Hit { line: line_no, start: m.start, end: m.end, text: line.to_owned(), text_start: 0 })
+            .collect();
+    }
+
+    let mut order: Vec<usize> = (0..matches.len()).collect();
+    if !matches.windows(2).all(|w| w[0].start <= w[1].start) {
+        order.sort_by_key(|&i| matches[i].start);
+    }
+    let windows: Vec<(usize, usize)> = matches
+        .iter()
+        .map(|m| {
+            let ws = m.start.saturating_sub(HIT_CONTEXT_BEFORE);
+            let we = m.end.saturating_add(HIT_CONTEXT_AFTER).min(ws.saturating_add(MAX_HIT_CHARS));
+            (ws, we.max(m.start.saturating_add(1)))
+        })
+        .collect();
+
+    let mut out: Vec<Option<(String, usize)>> = vec![None; matches.len()];
+    let mut active: Vec<(usize, usize, usize)> = Vec::new();
+    let mut next = 0;
+
+    for (char_idx, (byte_idx, _)) in line.char_indices().enumerate() {
+        active.retain(|&(idx, we, start_byte)| {
+            if char_idx >= we {
+                out[idx] = Some((line[start_byte..byte_idx].to_owned(), windows[idx].0));
+                false
+            } else {
+                true
+            }
+        });
+        while next < order.len() {
+            let idx = order[next];
+            let (ws, we) = windows[idx];
+            if char_idx < ws {
+                break;
+            }
+            if ws >= we {
+                out[idx] = Some((String::new(), ws));
+            } else {
+                active.push((idx, we, byte_idx));
+            }
+            next += 1;
+        }
+        if next == order.len() && active.is_empty() {
+            break;
+        }
+    }
+    for (idx, _, start_byte) in active {
+        out[idx] = Some((line[start_byte..].to_owned(), windows[idx].0));
+    }
+
+    matches
+        .iter()
+        .enumerate()
+        .map(|(i, m)| {
+            let (text, text_start) = out[i].take().unwrap_or_default();
+            Hit { line: line_no, start: m.start, end: m.end, text, text_start }
+        })
+        .collect()
+}
+
 /// A short excerpt of `hit`'s line around the match: (before, match, after).
 pub fn excerpt(hit: &Hit) -> (String, String, String) {
     let chars: Vec<char> = hit.text.chars().collect();
-    let start = hit.start.min(chars.len());
-    let end = hit.end.min(chars.len());
+    let start = hit.start.saturating_sub(hit.text_start).min(chars.len());
+    let end = hit.end.saturating_sub(hit.text_start).min(chars.len());
     let from = start.saturating_sub(30);
     // Start at a word boundary when cutting the line.
     let from = if from == 0 { 0 } else { (from..start).find(|&i| chars[i - 1] == ' ').unwrap_or(from) };
     let to = (end + 80).min(chars.len());
     let before: String = chars[from..start].iter().collect();
-    let before = if from > 0 { format!("…{}", before) } else { before.trim_start().to_owned() };
+    let before = if hit.text_start + from > 0 { format!("…{}", before) } else { before.trim_start().to_owned() };
     let after: String = chars[end..to].iter().collect();
     let after = if to < chars.len() { format!("{after}…") } else { after };
     (before, chars[start..end].iter().collect(), after)
@@ -404,25 +488,44 @@ mod tests {
         let result = search(&folder.files, "hello", false, &HashMap::new(), &cancel, 100);
         assert_eq!(result.total, 4);
         assert_eq!(result.files.len(), 2);
-        assert_eq!(result.files[0].hits[0], Hit { line: 2, start: 0, end: 5, text: "Hello World".to_owned() });
+        assert_eq!(result.files[0].hits[0], Hit { line: 2, start: 0, end: 5, text: "Hello World".to_owned(), text_start: 0 });
         let result = search(&folder.files, "hello", true, &HashMap::new(), &cancel, 100);
         assert_eq!(result.total, 2);
         // Unsaved text in an open tab is searched instead of the file.
         let open = HashMap::from([(folder.files[0].clone(), "nothing\nsay hello\n".to_owned())]);
         let result = search(&folder.files, "hello", true, &open, &cancel, 100);
-        assert_eq!(result.files[0].hits, [Hit { line: 1, start: 4, end: 9, text: "say hello".to_owned() }]);
+        assert_eq!(result.files[0].hits, [Hit { line: 1, start: 4, end: 9, text: "say hello".to_owned(), text_start: 0 }]);
         let result = search(&folder.files, "l", false, &HashMap::new(), &cancel, 5);
         assert!(result.truncated);
         assert_eq!(result.total, 5);
     }
 
     #[test]
+    fn long_lines_keep_bounded_excerpts() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("huge.md");
+        let padding = "word ".repeat(200);
+        let line = format!("{padding}needle {padding}needle end");
+        std::fs::write(&path, &line).unwrap();
+        let cancel = AtomicBool::new(false);
+        let result = search(&[path], "needle", true, &HashMap::new(), &cancel, 50);
+        assert_eq!(result.total, 2);
+        for hit in &result.files[0].hits {
+            assert!(hit.text.len() <= MAX_HIT_LINE_BYTES * 4);
+            let (before, m, after) = excerpt(hit);
+            assert!(before.starts_with('…'), "{before:?}");
+            assert_eq!(m, "needle");
+            assert!(after.ends_with('…') || after.ends_with("end"), "{after:?}");
+        }
+    }
+
+    #[test]
     fn excerpts_and_offsets() {
-        let hit = Hit { line: 0, start: 4, end: 9, text: "say hello there".to_owned() };
+        let hit = Hit { line: 0, start: 4, end: 9, text: "say hello there".to_owned(), text_start: 0 };
         assert_eq!(excerpt(&hit), ("say ".to_owned(), "hello".to_owned(), " there".to_owned()));
         let long = format!("{} needle {}", "word ".repeat(20), "tail ".repeat(30));
         let start = long.find("needle").unwrap();
-        let (before, m, after) = excerpt(&Hit { line: 0, start, end: start + 6, text: long.clone() });
+        let (before, m, after) = excerpt(&Hit { line: 0, start, end: start + 6, text: long.clone(), text_start: 0 });
         assert!(before.starts_with('…') && before.len() < 40, "{before:?}");
         assert_eq!(m, "needle");
         assert!(after.ends_with('…'));

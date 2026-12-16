@@ -99,19 +99,20 @@ impl DotMdPadApp {
     /// that was active; a closed tab ends the pair.
     pub(super) fn fix_pair(&mut self) {
         let active = self.active_uid();
+        let Some((a, b)) = self.pair.as_ref().map(|p| (p.primary, p.secondary)) else { return };
+        if a == b || self.uid_index(a).is_none() || self.uid_index(b).is_none() {
+            self.pair = None;
+            return;
+        }
         let Some(pair) = &mut self.pair else { return };
-        if active != pair.primary && active != pair.secondary {
-            if pair.last_active == pair.primary {
+        if active != a && active != b {
+            if pair.last_active == a {
                 pair.primary = active;
             } else {
                 pair.secondary = active;
             }
         }
         pair.last_active = active;
-        let (a, b) = (pair.primary, pair.secondary);
-        if a == b || self.uid_index(a).is_none() || self.uid_index(b).is_none() {
-            self.pair = None;
-        }
     }
 
     /// Run `f` with tab `uid` as the current document (swapping it in if it isn't).
@@ -120,16 +121,18 @@ impl DotMdPadApp {
         if index == self.active {
             return Some(f(self));
         }
-        let previous = self.active;
+        let previous_uid = self.active_uid();
         self.park();
         self.active = index;
         self.unpark();
         self.showing_other = true;
         let result = f(self);
         self.showing_other = false;
-        self.park();
-        self.active = previous;
-        self.unpark();
+        if let Some(previous) = self.uid_index(previous_uid) {
+            self.park();
+            self.active = previous;
+            self.unpark();
+        }
         Some(result)
     }
 
@@ -192,7 +195,13 @@ impl DotMdPadApp {
             if ctx.input(|i| i.viewport().close_requested()) {
                 closed = true;
             }
-            self.handle_shortcuts(&ctx);
+            if !self.has_modal_open()
+                && ctx.input(|i| i.viewport().focused.unwrap_or(false))
+                && let Some(idx) = self.uid_index(uid)
+            {
+                self.activate(&ctx, idx);
+            }
+            self.handle_child_shortcuts(&ctx);
             let backdrop = egui::Frame::new().fill(ctx.global_style().visuals.panel_fill);
             egui::CentralPanel::default().frame(backdrop).show(ui, |ui| self.doc_view(ui, uid));
             #[cfg(not(target_arch = "wasm32"))]
@@ -209,7 +218,10 @@ impl DotMdPadApp {
     pub(super) fn tab_drag_update(&mut self, ctx: &egui::Context, uid: u64, previous: u64, tab_bar_bottom: f32) {
         let drag = self.tab_drag.get_or_insert(TabDrag { uid, previous, last: Pos2::ZERO, left: false });
         match ctx.input(|i| i.pointer.latest_pos()) {
-            Some(pos) if ctx.content_rect().contains(pos) => drag.last = pos,
+            Some(pos) if ctx.content_rect().contains(pos) => {
+                drag.last = pos;
+                drag.left = false;
+            }
             Some(pos) => {
                 drag.last = pos;
                 drag.left = true;

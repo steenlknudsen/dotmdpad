@@ -11,7 +11,7 @@ use std::path::Path;
 use windows::Data::Pdf::{PdfDocument, PdfPageRenderOptions};
 use windows::Storage::StorageFile;
 use windows::Storage::Streams::{DataReader, InMemoryRandomAccessStream};
-use windows::Win32::Foundation::{GlobalFree, HGLOBAL};
+use windows::Win32::Foundation::{GlobalFree, HGLOBAL, RPC_E_CHANGED_MODE};
 use windows::Win32::Graphics::Printing::GetDefaultPrinterW;
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateDCW, DEVMODEW, DIB_RGB_COLORS, DeleteDC, GetDeviceCaps, HALFTONE, HDC,
@@ -20,7 +20,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::Storage::Xps::{AbortDoc, DOCINFOW, EndDoc, EndPage, StartDocW, StartPage};
 use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
-use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
+use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
 use windows::Win32::UI::Controls::Dialogs::{
     DEVNAMES, PD_NOCURRENTPAGE, PD_NOSELECTION, PD_PAGENUMS, PD_RESULT_PRINT, PD_USEDEVMODECOPIESANDCOLLATE,
     PRINTDLGEXW, PRINTPAGERANGE, PrintDlgExW, START_PAGE_GENERAL,
@@ -61,6 +61,52 @@ impl Drop for Globals {
     }
 }
 
+struct GlobalLockGuard {
+    handle: HGLOBAL,
+    ptr: *const u8,
+}
+
+impl GlobalLockGuard {
+    /// # Safety
+    /// `handle` must be a valid global memory handle.
+    unsafe fn lock(handle: HGLOBAL) -> Option<Self> {
+        // SAFETY: caller guarantees `handle` is valid.
+        let ptr = unsafe { GlobalLock(handle) }.cast::<u8>();
+        (!ptr.is_null()).then_some(Self { handle, ptr })
+    }
+}
+
+impl Drop for GlobalLockGuard {
+    fn drop(&mut self) {
+        // SAFETY: `self.handle` was locked by `GlobalLockGuard::lock`.
+        let _ = unsafe { GlobalUnlock(self.handle) };
+    }
+}
+
+struct WinRtGuard(bool);
+
+impl WinRtGuard {
+    fn init() -> Result<Self, String> {
+        // SAFETY: plain WinRT apartment initialisation of the current thread.
+        match unsafe { RoInitialize(RO_INIT_MULTITHREADED) } {
+            Ok(()) => Ok(Self(true)),
+            Err(e) if e.code() == RPC_E_CHANGED_MODE => {
+                Err("Cannot initialise Windows PDF rendering on an STA thread.".to_owned())
+            }
+            Err(e) => Err(format!("Could not initialise Windows PDF rendering: {}", e.message())),
+        }
+    }
+}
+
+impl Drop for WinRtGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            // SAFETY: paired with a successful `RoInitialize` on this thread.
+            unsafe { RoUninitialize() };
+        }
+    }
+}
+
 /// Copy a global memory block into an 8-byte aligned buffer.
 ///
 /// # Safety
@@ -68,13 +114,14 @@ impl Drop for Globals {
 unsafe fn global_copy(h: HGLOBAL) -> Result<Vec<u64>, String> {
     unsafe {
         let size = GlobalSize(h);
-        let ptr = GlobalLock(h).cast::<u8>();
-        if ptr.is_null() || size == 0 {
+        let Some(guard) = GlobalLockGuard::lock(h) else {
+            return Err("Could not read the printer settings.".to_owned());
+        };
+        if size == 0 {
             return Err("Could not read the printer settings.".to_owned());
         }
         let mut buf = vec![0u64; size.div_ceil(8)];
-        std::ptr::copy_nonoverlapping(ptr, buf.as_mut_ptr().cast::<u8>(), size);
-        let _ = GlobalUnlock(h);
+        std::ptr::copy_nonoverlapping(guard.ptr, buf.as_mut_ptr().cast::<u8>(), size);
         Ok(buf)
     }
 }
@@ -85,17 +132,23 @@ unsafe fn global_copy(h: HGLOBAL) -> Result<Vec<u64>, String> {
 /// `h` must be a valid global memory handle holding a `DEVNAMES` structure.
 unsafe fn device_name(h: HGLOBAL) -> Result<Vec<u16>, String> {
     unsafe {
-        let base = GlobalLock(h).cast::<u16>();
-        if base.is_null() {
+        let byte_size = GlobalSize(h);
+        let Some(guard) = GlobalLockGuard::lock(h) else {
+            return Err("Could not read the printer name.".to_owned());
+        };
+        if byte_size < size_of::<DEVNAMES>() {
             return Err("Could not read the printer name.".to_owned());
         }
-        let names = &*base.cast::<DEVNAMES>();
-        // Offsets are in characters from the start of the block.
-        let start = base.add(usize::from(names.wDeviceOffset));
-        let len = (0..).take_while(|&i| *start.add(i) != 0).count();
-        let mut name = std::slice::from_raw_parts(start, len).to_vec();
+        let names = &*guard.ptr.cast::<DEVNAMES>();
+        let offset_bytes = usize::from(names.wDeviceOffset) * 2;
+        if offset_bytes < size_of::<DEVNAMES>() || offset_bytes >= byte_size {
+            return Err("Could not read the printer name.".to_owned());
+        }
+        let max_units = (byte_size - offset_bytes) / 2;
+        let slice = std::slice::from_raw_parts(guard.ptr.add(offset_bytes).cast::<u16>(), max_units);
+        let len = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+        let mut name = slice[..len].to_vec();
         name.push(0);
-        let _ = GlobalUnlock(h);
         Ok(name)
     }
 }
@@ -186,8 +239,7 @@ pub fn render_pdf_pages(
     scale: f32,
     mut page: impl FnMut(u32, u32, image::RgbaImage) -> bool,
 ) -> Result<(), String> {
-    // SAFETY: plain COM initialisation of the current thread.
-    let _ = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
+    let _winrt = WinRtGuard::init()?;
     let doc = load_pdf(pdf).map_err(|e| format!("Could not read the preview: {}", e.message()))?;
     let count = doc.PageCount().map_err(|e| e.message())?;
     for index in 0..count {
@@ -218,8 +270,22 @@ impl PrintJob {
 
     /// Connect to the printer. Use the result on one thread only.
     pub fn open(&self) -> Result<Printer, String> {
-        let devmode = (!self.devmode.is_empty()).then(|| self.devmode.as_ptr().cast::<DEVMODEW>());
-        // SAFETY: `device` is NUL-terminated and `devmode` holds a DEVMODEW from the dialog.
+        let devmode = if self.devmode.is_empty() {
+            None
+        } else {
+            let byte_size = self.devmode.len() * size_of::<u64>();
+            if byte_size < size_of::<DEVMODEW>() {
+                return Err("Invalid printer settings.".to_owned());
+            }
+            // SAFETY: `self.devmode` is 8-byte aligned and at least `size_of::<DEVMODEW>()` bytes.
+            let dm = unsafe { &*self.devmode.as_ptr().cast::<DEVMODEW>() };
+            let needed = usize::from(dm.dmSize) + usize::from(dm.dmDriverExtra);
+            if usize::from(dm.dmSize) < size_of::<DEVMODEW>() || needed > byte_size {
+                return Err("Invalid printer settings.".to_owned());
+            }
+            Some(self.devmode.as_ptr().cast::<DEVMODEW>())
+        };
+        // SAFETY: `device` is NUL-terminated and `devmode` is bounds-checked above.
         let dc = unsafe { CreateDCW(PCWSTR::null(), PCWSTR(self.device.as_ptr()), PCWSTR::null(), devmode) };
         if dc.is_invalid() {
             return Err(format!("Could not connect to the printer “{}”.", self.printer_name()));
@@ -374,9 +440,7 @@ impl Printer {
     /// (only for print-to-file printers such as "Microsoft Print to PDF").
     /// Returns the number of pages sent. Blocks: run it on a background thread.
     pub fn print_pdf(&self, job: &PrintJob, pdf: &Path, title: &str, output: Option<&Path>) -> Result<usize, String> {
-        // WinRT needs an apartment on this thread; "already initialised" is fine too.
-        // SAFETY: plain COM initialisation of the current thread.
-        let _ = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
+        let _winrt = WinRtGuard::init()?;
         let doc = load_pdf(pdf).map_err(|e| format!("Could not read the document to print: {}", e.message()))?;
         let count = doc.PageCount().map_err(|e| e.message())?;
         let pages = job.pages(count);
@@ -525,6 +589,22 @@ mod tests {
         // First stored row is the image's bottom row (y = 1): pixels (0,1) and (1,1).
         assert_eq!(&bits[0..8], &[200, 100, 1, 200, 100, 11, 0, 0]);
         assert_eq!(&bits[8..16], &[200, 100, 0, 200, 100, 10, 0, 0]);
+    }
+
+    #[test]
+    fn open_rejects_truncated_devmode() {
+        let job = PrintJob { device: wide("Printer"), devmode: vec![0u64; 2], ranges: None };
+        assert!(job.open().is_err());
+
+        let mut dm_words = vec![0u64; size_of::<DEVMODEW>().div_ceil(8)];
+        // SAFETY: `dm_words` is zeroed, aligned, and holds a full `DEVMODEW`.
+        unsafe {
+            let dm = &mut *dm_words.as_mut_ptr().cast::<DEVMODEW>();
+            dm.dmSize = size_of::<DEVMODEW>() as u16;
+            dm.dmDriverExtra = 1024;
+        }
+        let job = PrintJob { device: wide("Printer"), devmode: dm_words, ranges: None };
+        assert!(job.open().is_err());
     }
 
     /// Lays out a document for the default printer and renders preview images of its pages.

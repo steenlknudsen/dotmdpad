@@ -66,11 +66,28 @@ pub const MARKDOWN_EXTENSIONS: &[&str] = &["md", "markdown", "mdown", "mkd", "mk
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 /// Percent-encode a filesystem path into a `file://` URL for a directory (ends with `/`).
 pub fn dir_to_file_url(path: &str) -> String {
-    let normalized = path.replace('\\', "/");
+    let mut normalized = path.replace('\\', "/");
+    let mut is_unc = false;
+    if normalized.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("//?/unc/")) {
+        normalized = normalized[8..].to_owned();
+        is_unc = !normalized.trim_end_matches('/').is_empty();
+    } else if let Some(rest) = normalized.strip_prefix("//?/") {
+        normalized = rest.to_owned();
+    } else if let Some(rest) = normalized.strip_prefix("//")
+        && !rest.is_empty()
+        && !rest.starts_with('/')
+    {
+        normalized = rest.to_owned();
+        is_unc = true;
+    }
+
     let trimmed = normalized.trim_end_matches('/');
     let mut url = String::from("file://");
-    if !trimmed.starts_with('/') {
+    if !is_unc && !trimmed.starts_with('/') {
         url.push('/');
+    }
+    if trimmed.is_empty() {
+        return url;
     }
     for b in trimmed.bytes() {
         match b {
@@ -99,6 +116,10 @@ mod tests {
     #[test]
     fn file_urls() {
         assert_eq!(dir_to_file_url(r"C:\Users\Ann Lee\docs"), "file:///C:/Users/Ann%20Lee/docs/");
+        assert_eq!(dir_to_file_url(r"\\?\C:\Users\Ann Lee\docs"), "file:///C:/Users/Ann%20Lee/docs/");
+        assert_eq!(dir_to_file_url(r"\\server\share\docs"), "file://server/share/docs/");
+        assert_eq!(dir_to_file_url(r"\\?\UNC\server\share\docs"), "file://server/share/docs/");
+        assert_eq!(dir_to_file_url("/"), "file:///");
         assert_eq!(dir_to_file_url("/home/ann/notes/"), "file:///home/ann/notes/");
         assert_eq!(dir_to_file_url("/tmp/æ#"), "file:///tmp/%C3%A6%23/");
     }

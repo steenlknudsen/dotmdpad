@@ -82,6 +82,7 @@ const SC_CLOSE_TAB: KeyboardShortcut = cmd(Key::W);
 #[cfg(not(target_arch = "wasm32"))]
 const SC_COPY_FORMATTED: KeyboardShortcut = cmd_shift(Key::C);
 #[cfg(not(target_arch = "wasm32"))]
+const SC_PASTE_PLAIN: KeyboardShortcut = cmd_shift(Key::V);
 #[cfg(not(target_arch = "wasm32"))]
 const SC_GO_TO_FILE: KeyboardShortcut = cmd_shift(Key::N);
 #[cfg(not(target_arch = "wasm32"))]
@@ -179,6 +180,17 @@ struct ScrollMetrics {
     max: f32,
 }
 
+#[derive(PartialEq)]
+struct PlacedKey {
+    revision: u64,
+    width_bits: u32,
+    compact_ui: bool,
+    font_size_bits: u32,
+    dark: bool,
+    ppp_bits: u32,
+    image_base: Option<String>,
+}
+
 #[derive(Default)]
 struct ScrollSync {
     last: Option<(f32, f32)>,
@@ -190,6 +202,8 @@ struct ScrollSync {
     blocks: Option<(u64, Vec<crate::preview_map::Block>, String)>,
     /// Where the blocks were drawn last time.
     placed: Vec<crate::preview_map::Placed>,
+    /// Layout parameters for which `placed` holds measured block heights.
+    placed_key: Option<PlacedKey>,
     /// The preview's visible area on screen.
     preview_rect: Option<egui::Rect>,
     /// The editor's text layout, and where it starts in the editor's scrolled content.
@@ -288,6 +302,7 @@ pub struct DotMdPadApp {
     rename: Option<String>,
     toast: Option<Toast>,
     last_autoformat: Option<AutoformatUndo>,
+    undo_cache: Option<(u64, Id, u64, (bool, bool))>,
     last_title: String,
     /// A PDF is being rendered on a background thread.
     #[cfg(not(target_arch = "wasm32"))]
@@ -463,7 +478,7 @@ impl DotMdPadApp {
         #[cfg(not(target_arch = "wasm32"))]
         let spelling_dir = data_dir.clone();
         #[cfg(not(target_arch = "wasm32"))]
-        let (disk, recovered) = disk::DiskState::start(data_dir);
+        let disk = disk::DiskState::start(data_dir);
         #[cfg(target_arch = "wasm32")]
         let _ = (data_dir, &files);
 
@@ -505,6 +520,7 @@ impl DotMdPadApp {
             rename: None,
             toast: None,
             last_autoformat: None,
+            undo_cache: None,
             last_title: String::new(),
             #[cfg(not(target_arch = "wasm32"))]
             pdf_busy: Default::default(),
@@ -571,7 +587,7 @@ impl DotMdPadApp {
             if !session.is_empty() {
                 app.activate(ctx, session_active);
             }
-            app.restore(ctx, recovered);
+            app.restore(ctx);
             for path in files {
                 app.open_path(ctx, path);
             }
@@ -734,6 +750,27 @@ impl DotMdPadApp {
         self.notify_with_action(ctx, message, undo, ToastAction::RevertAutoformat);
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    fn paste_plain_text(&mut self, ctx: &egui::Context) {
+        if !self.settings.view_mode.shows_editor() || !ctx.memory(|m| m.has_focus(self.editor_id)) {
+            return;
+        }
+        if self.clipboard.is_none() {
+            self.clipboard = arboard::Clipboard::new().ok();
+        }
+        let Some(raw) = self.clipboard.as_mut().and_then(|c| c.get_text().ok()) else {
+            return;
+        };
+        let (raw, _) = crate::document::normalize_newlines(raw);
+        let sel = self.current_selection(ctx);
+        let start = editing::char_to_byte(&self.doc.text, sel.start);
+        let end = editing::char_to_byte(&self.doc.text, sel.end);
+        self.doc.text.replace_range(start..end, &raw);
+        self.doc.mark_changed();
+        let caret = sel.start + raw.chars().count();
+        self.select_in_editor(ctx, caret..caret, true);
+    }
+
     // -----------------------------------------------------------------------
     // Document lifecycle
     // -----------------------------------------------------------------------
@@ -747,13 +784,24 @@ impl DotMdPadApp {
         // Fresh cursor and undo history for the new document.
         TextEditState::default().store(ctx, self.editor_id);
         self.selection = 0..0;
+        self.scroll_to_cursor = false;
         self.find.key = None;
         self.find.current = None;
+        self.outline.0 = u64::MAX;
+        self.stats.0 = u64::MAX;
+        self.last_autoformat = None;
+        self.undo_cache = None;
         self.sync = ScrollSync { drive_editor: Some(0.0), drive_preview: Some(0.0), ..Default::default() };
         self.md_cache = CommonMarkCache::default();
+        self.highlight_cache = highlight::Cache::default();
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.pending_image = None;
+            self.spelling.key = None;
+            self.spelling.other = None;
+            self.spelling.menu = None;
+            self.link_picker = None;
+            self.history_view = None;
             let path = self.doc.path.clone();
             self.disk.remember(path.as_deref());
         }
@@ -880,6 +928,8 @@ impl DotMdPadApp {
     /// Open a file in a new tab, or switch to its tab if it is already open.
     #[cfg(not(target_arch = "wasm32"))]
     fn open_path(&mut self, ctx: &egui::Context, path: std::path::PathBuf) {
+        let original = path;
+        let path = std::path::absolute(&original).unwrap_or_else(|_| original.clone());
         if path.is_dir() {
             self.set_folder(ctx, path);
             return;
@@ -888,42 +938,25 @@ impl DotMdPadApp {
             self.activate(ctx, index);
             return;
         }
-        match platform::read(&path) {
-            Ok(bytes) => {
+        match disk::read_document_file(&path) {
+            Ok((bytes, identity)) => {
                 let name = file_name_of(&path);
                 self.open_in_tab(ctx, Document::from_bytes(name.clone(), Some(path), &bytes));
+                self.disk.set_identity(identity);
                 self.notify(ctx, format!("Opened {name}"));
             }
             Err(e) => {
                 if !path.exists() {
-                    self.settings.recent_files.retain(|p| p != &path);
+                    self.settings.recent_files.retain(|p| p != &path && p != &original);
                 }
-                self.notify_error(ctx, e);
+                self.notify_error(ctx, format!("Could not open {}: {e}", path.display()));
             }
         }
     }
 
     fn open_dropped(&mut self, ctx: &egui::Context, file: egui::DroppedFileHandle) {
         #[cfg(not(target_arch = "wasm32"))]
-        {
-            let path = file.path().to_path_buf();
-            if path.is_dir() {
-                self.set_folder(ctx, path);
-                return;
-            }
-            if let Some(index) = self.tab_with_path(&path) {
-                self.activate(ctx, index);
-                return;
-            }
-            match file.bytes() {
-                Ok(bytes) => {
-                    let name = file_name_of(&path);
-                    self.open_in_tab(ctx, Document::from_bytes(name.clone(), Some(path), &bytes));
-                    self.notify(ctx, format!("Opened {name}"));
-                }
-                Err(e) => self.notify_error(ctx, format!("Could not open dropped file: {e}")),
-            }
-        }
+        self.open_path(ctx, file.path().to_path_buf());
         #[cfg(target_arch = "wasm32")]
         platform::read_dropped(file, self.tx.clone(), ctx.clone());
     }
@@ -935,15 +968,16 @@ impl DotMdPadApp {
             let Some(path) = self.doc.path.clone() else {
                 return self.save_as(ctx);
             };
-            match disk::write_file(self.disk.history.as_ref(), &path, &self.doc) {
-                Ok(()) => {
+            match self.disk.doc.save_checked(&path, &self.doc, self.disk.history.as_ref(), true) {
+                Ok(true) => {
                     self.doc.mark_saved();
-                    self.disk.remember(Some(&path));
+                    self.disk.forget(self.active_uid());
                     self.notify(ctx, format!("Saved {}", self.doc.name));
                     true
                 }
+                Ok(false) => false,
                 Err(e) => {
-                    self.notify_error(ctx, e);
+                    self.notify_error(ctx, format!("Could not save {}: {e}", path.display()));
                     false
                 }
             }
@@ -972,11 +1006,13 @@ impl DotMdPadApp {
             let Some(path) = platform::pick_save(&self.doc.name, dir.as_deref()) else {
                 return false;
             };
+            let path = std::path::absolute(&path).unwrap_or(path);
             match disk::write_file(self.disk.history.as_ref(), &path, &self.doc) {
                 Ok(()) => {
                     self.doc.name = file_name_of(&path);
                     self.doc.path = Some(path.clone());
                     self.doc.mark_saved();
+                    self.disk.forget(self.active_uid());
                     self.disk.remember(Some(&path));
                     if self.settings.folder.as_ref().is_some_and(|f| path.starts_with(f)) {
                         self.scan_folder(ctx);
@@ -1258,13 +1294,23 @@ impl DotMdPadApp {
     /// The current editor selection as sorted character indices.
     fn current_selection(&self, ctx: &egui::Context) -> Range<usize> {
         let len = self.char_count();
-        TextEditState::load(ctx, self.editor_id)
+        let state_sel = TextEditState::load(ctx, self.editor_id)
             .and_then(|s| s.cursor.char_range())
             .map(|r| {
                 let range = r.as_sorted_char_range();
                 range.start.0.min(len)..range.end.0.min(len)
             })
-            .unwrap_or(len..len)
+            .unwrap_or(len..len);
+        // Unfocused egui `TextEdit` collapses non-empty selections to their primary end;
+        // recover the range preserved in `self.selection` by Find/Go-to.
+        if !ctx.memory(|m| m.has_focus(self.editor_id))
+            && !self.selection.is_empty()
+            && state_sel == (self.selection.end.min(len)..self.selection.end.min(len))
+        {
+            self.selection.start.min(len)..self.selection.end.min(len)
+        } else {
+            state_sel
+        }
     }
 
     /// Select `range` (character indices) in the editor, focus it and scroll it into view.
@@ -1318,18 +1364,34 @@ impl DotMdPadApp {
             self.doc.text = text;
             self.doc.mark_changed();
             state.cursor.set_char_range(Some(cursor));
+            let r = cursor.as_sorted_char_range();
+            self.selection = r.start.0..r.end.0;
+            self.scroll_to_cursor = true;
         }
+        self.undo_cache = None;
         state.set_undoer(undoer);
         state.store(ctx, self.editor_id);
         ctx.memory_mut(|m| m.request_focus(self.editor_id));
     }
 
-    fn can_undo_redo(&self, ctx: &egui::Context) -> (bool, bool) {
-        TextEditState::load(ctx, self.editor_id).map_or((false, false), |state| {
+    fn can_undo_redo(&mut self, ctx: &egui::Context) -> (bool, bool) {
+        let bucket = (ctx.input(|i| i.time) * 4.0) as u64;
+        let rev = self.doc.revision;
+        let id = self.editor_id;
+        if let Some((r, eid, b, cached)) = self.undo_cache
+            && r == rev
+            && eid == id
+            && b == bucket
+        {
+            return cached;
+        }
+        let state = TextEditState::load(ctx, id).map_or((false, false), |state| {
             let undoer = state.undoer();
             let current = (state.cursor.char_range().unwrap_or_default(), self.doc.text.clone());
             (undoer.has_undo(&current), undoer.has_redo(&current))
-        })
+        });
+        self.undo_cache = Some((rev, id, bucket, state));
+        state
     }
 
     fn change_font_size(&mut self, delta: f32) {
@@ -1414,7 +1476,7 @@ impl DotMdPadApp {
         #[cfg(not(target_arch = "wasm32"))]
         {
             open = open
-                || self.disk.doc.conflict.is_some()
+                || (self.disk.doc.conflict.is_some() && !self.disk.doc.conflict_deferred)
                 || self.folders.has_modal_open()
                 || self.history_view.is_some()
                 || self.pending_open_file.is_some();
@@ -1426,7 +1488,16 @@ impl DotMdPadApp {
         open
     }
 
-    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+    /// Run shortcuts inside a child viewport and bring the main window forward if a modal opens.
+    pub(super) fn handle_child_shortcuts(&mut self, ctx: &egui::Context) {
+        let had_modal = self.has_modal_open();
+        self.handle_shortcuts(ctx);
+        if !had_modal && self.has_modal_open() {
+            ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, ViewportCommand::Focus);
+        }
+    }
+
+    pub(super) fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         if self.has_modal_open() {
             return;
         }
@@ -1454,6 +1525,9 @@ impl DotMdPadApp {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
+            if ctx.memory(|m| m.has_focus(self.editor_id)) && pressed(&SC_PASTE_PLAIN) {
+                self.paste_plain_text(ctx);
+            }
             if pressed(&SC_COPY_FORMATTED) {
                 self.copy_formatted(ctx);
             }
@@ -1537,7 +1611,7 @@ impl DotMdPadApp {
     }
 
     fn update_title(&mut self, ctx: &egui::Context) {
-        let title = format!("{}{} — dotMDpad", if self.doc.is_dirty() { "{25CF} " } else { "" }, self.doc.name);
+        let title = format!("{}{} — dotMDpad", if self.doc.is_dirty() { "\u{25CF} " } else { "" }, self.doc.name);
         if title != self.last_title {
             #[cfg(not(target_arch = "wasm32"))]
             ctx.send_viewport_cmd(ViewportCommand::Title(title.clone()));
@@ -2066,6 +2140,12 @@ impl DotMdPadApp {
             } else if self.doc.path.is_some() {
                 ui.label(RichText::new("✔ Saved").color(weak));
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            if self.disk.doc.conflict.is_some() && self.disk.doc.conflict_deferred
+                && ui.button("Resolve file conflict").on_hover_text("Auto-save is paused for this file.").clicked()
+            {
+                self.disk.doc.conflict_deferred = false;
+            }
             if !IS_WEB {
                 // One click to see and change whether changes are saved automatically.
                 let (label, color) = if self.settings.auto_save {
@@ -2318,17 +2398,33 @@ impl DotMdPadApp {
 
         let editor_margin =
             if self.settings.compact_ui { egui::Margin::symmetric(12, 6) } else { egui::Margin::symmetric(18, 14) };
-        let Self { doc, highlight_cache, editor_id, scroll_to_cursor, .. } = self;
+        let Self { doc, highlight_cache, editor_id, scroll_to_cursor, find, showing_other, .. } = self;
         let output = scroll.show(ui, |ui| {
             let total = ui.available_width();
             let width = max_width.map_or(total, |m| total.min(m));
             let pad = ((total - width) / 2.0).max(0.0);
             ui.horizontal_top(|ui| {
                 ui.add_space(pad);
+                let mut called = false;
                 let mut layouter = |ui: &Ui, buf: &dyn egui::TextBuffer, wrap_width: f32| {
-                    let mut job = highlight_cache.get(buf.as_str(), font_size, dark, &match_bytes, current_bytes.as_ref());
-                    job.wrap.max_width = wrap_width;
-                    ui.fonts_mut(|f| f.layout_job(job))
+                    let live;
+                    let (matches_ref, current_ref) = if called
+                        && find.open
+                        && !find.query.is_empty()
+                        && !*showing_other
+                        && !highlight_cache.is_same_text(buf.as_str())
+                    {
+                        let char_matches = find::find_all(buf.as_str(), &find.query, find.case_sensitive);
+                        let mut map = CharToByte::new(buf.as_str());
+                        let bytes: Vec<Range<usize>> = char_matches.iter().map(|r| map.get(r.start)..map.get(r.end)).collect();
+                        let cur = find.current.and_then(|i| bytes.get(i).cloned());
+                        live = (bytes, cur);
+                        (&live.0[..], live.1.as_ref())
+                    } else {
+                        (&match_bytes[..], current_bytes.as_ref())
+                    };
+                    called = true;
+                    highlight_cache.layout(ui, buf.as_str(), font_size, wrap_width, dark, matches_ref, current_ref)
                 };
                 let min_height = ui.available_height().max(100.0);
                 let out = TextEdit::multiline(&mut doc.text)
@@ -2395,15 +2491,38 @@ impl DotMdPadApp {
             self.sync.blocks = Some((self.doc.revision, blocks, defs));
         }
         let (_, blocks, defs) = self.sync.blocks.take().unwrap_or_default();
+        let prev_placed = std::mem::take(&mut self.sync.placed);
+        let prev_placed_key = self.sync.placed_key.take();
         let mut placed = Vec::with_capacity(blocks.len());
         // A task-list checkbox ticked in the preview: (block bytes, new block text).
         let mut ticked: Option<(Range<usize>, String)> = None;
+        let dark = ui.visuals().dark_mode;
+        let ppp_bits = ui.ctx().pixels_per_point().to_bits();
+        let mut measured_key = None;
 
         let output = scroll.show(ui, |ui| {
             let origin = ui.min_rect().top();
             let total = ui.available_width();
             let width = if centered { (total - 48.0).min(PREVIEW_MAX_WIDTH) } else { total - 40.0 }.max(120.0);
             let pad = ((total - width) / 2.0).max(0.0);
+            let key = PlacedKey {
+                revision: self.doc.revision,
+                width_bits: width.to_bits(),
+                compact_ui: self.settings.compact_ui,
+                font_size_bits: self.settings.editor_font_size.to_bits(),
+                dark,
+                ppp_bits,
+                image_base: image_base.clone(),
+            };
+            let can_virtualize = prev_placed_key.as_ref() == Some(&key) && prev_placed.len() == blocks.len();
+            measured_key = Some(key);
+            let clip = ui.clip_rect();
+            let vis_top = clip.top() - origin;
+            let vis_bottom = clip.bottom() - origin;
+            let overscan = (vis_bottom - vis_top).max(400.0) * 0.5;
+            let keep_top = vis_top - overscan;
+            let keep_bottom = vis_bottom + overscan;
+
             ui.horizontal_top(|ui| {
                 ui.add_space(pad);
                 ui.vertical(|ui| {
@@ -2416,6 +2535,21 @@ impl DotMdPadApp {
                         let source = &self.doc.text[block.bytes.clone()];
                         if i > 0 && !source.starts_with('#') {
                             ui.add_space(block_gap);
+                        }
+                        if can_virtualize {
+                            let prev = &prev_placed[i];
+                            let height = (prev.bottom - prev.top).max(0.0);
+                            let cur_top = ui.cursor().top() - origin;
+                            if cur_top + height < keep_top || cur_top > keep_bottom {
+                                let (_, rect) = ui.allocate_space(vec2(width, height));
+                                placed.push(crate::preview_map::Placed {
+                                    first_line: block.lines.start,
+                                    end_line: block.lines.end,
+                                    top: rect.top() - origin,
+                                    bottom: rect.bottom() - origin,
+                                });
+                                continue;
+                            }
                         }
                         // Reference-style links need the definitions, wherever they are.
                         let suffix = if !defs.is_empty() && source.contains('[') {
@@ -2455,6 +2589,7 @@ impl DotMdPadApp {
         });
         self.sync.blocks = Some((self.doc.revision, blocks, defs));
         self.sync.placed = placed;
+        self.sync.placed_key = measured_key;
         if let Some((bytes, text)) = ticked {
             self.doc.text.replace_range(bytes, &text);
             self.doc.mark_changed();

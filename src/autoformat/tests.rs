@@ -709,3 +709,29 @@ fn odd_input_does_not_panic() {
         let _ = format_paste(s, s);
     }
 }
+
+#[test]
+fn preserves_zwj_fenced_code_gfm_tables_and_loose_lists() {
+    assert_eq!(fmt("👩\u{200D}💻\n"), "👩\u{200D}💻\n");
+    let fenced = "```sh\n# comment   \n```\n\nHeading\n\nBody text long enough to count as prose here.\n";
+    assert_eq!(fmt(fenced), "```sh\n# comment   \n```\n\n## Heading\n\nBody text long enough to count as prose here.\n");
+
+    let gfm_table = "a | b\n---|---\n1 | 2\n";
+    assert_eq!(fmt(gfm_table), gfm_table);
+
+    let loose_list = "1. First\n\n2. Second\n\nClosing paragraph.\n";
+    assert_eq!(fmt(loose_list), loose_list);
+
+    assert_eq!(fmt("See mailto:ann@example.org and ```https://example.com```."), "See mailto:ann@example.org and ```https://example.com```.");
+    let unclosed = "```sh\ncode\n";
+    assert_eq!(fmt(unclosed), unclosed);
+    // An unclosed 3-backtick run must not match a shorter trailing backtick run as code.
+    assert_eq!(fmt("See ```https://example.com ``"), "See ```<https://example.com> ``");
+    // A trailing unclosed backtick after `[` must not break earlier closed code spans.
+    assert_eq!(fmt("`https://example.com` [a] `"), "`https://example.com` [a] `");
+    // Escaped backticks must not swallow a following code span or step inside UTF-8 chars.
+    assert_eq!(fmt(r"See \` and `https://example.com`"), r"See \` and `https://example.com`");
+    assert_eq!(fmt(r"\` https://example.com \` [a]"), r"\` <https://example.com> \` [a]");
+    assert_eq!(fmt(r"\`https://example.com\` [a]"), format!("{} [a]", fmt(r"\`https://example.com\`")));
+    assert_eq!(fmt(r"Path \é `https://example.com`"), r"Path \é `https://example.com`");
+}

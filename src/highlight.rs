@@ -171,7 +171,7 @@ pub fn highlight(
         b.push_color(content_end..pos, pal.text);
     }
 
-    let sections = apply_matches(b.sections, matches, current, pal);
+    let sections = apply_matches(text, b.sections, matches, current, pal);
     let mut job = LayoutJob { text: text.to_owned(), ..Default::default() };
     job.sections = sections
         .into_iter()
@@ -313,23 +313,37 @@ fn inline(b: &mut Builder<'_>, text: &str, range: Range<usize>, base: &TextForma
 
 /// Split sections so that find matches get a highlighted background.
 fn apply_matches(
+    text: &str,
     sections: Vec<(Range<usize>, TextFormat)>,
     matches: &[Range<usize>],
     current: Option<&Range<usize>>,
     pal: &Palette,
 ) -> Vec<(Range<usize>, TextFormat)> {
-    if matches.is_empty() {
+    let mut sanitized: Vec<Range<usize>> = matches
+        .iter()
+        .filter(|m| {
+            m.start < m.end
+                && m.end <= text.len()
+                && text.is_char_boundary(m.start)
+                && text.is_char_boundary(m.end)
+        })
+        .cloned()
+        .collect();
+    if sanitized.is_empty() {
         return sections;
     }
-    let mut out = Vec::with_capacity(sections.len() + matches.len() * 2);
+    if !sanitized.windows(2).all(|w| w[0].start <= w[1].start) {
+        sanitized.sort_by_key(|r| (r.start, r.end));
+    }
+    let mut out = Vec::with_capacity(sections.len() + sanitized.len() * 2);
     let mut mi = 0;
     for (range, format) in sections {
         let mut start = range.start;
         while start < range.end {
-            while mi < matches.len() && matches[mi].end <= start {
+            while mi < sanitized.len() && sanitized[mi].end <= start {
                 mi += 1;
             }
-            match matches.get(mi) {
+            match sanitized.get(mi) {
                 Some(m) if m.start < range.end => {
                     if m.start > start {
                         out.push((start..m.start, format.clone()));
@@ -354,22 +368,77 @@ fn apply_matches(
 /// Everything the highlighted output depends on: text, font size, theme and find matches.
 type CacheKey = (String, u32, bool, Vec<Range<usize>>, Option<Range<usize>>);
 
-/// Remembers the last highlighted text so we don't rebuild the layout job every frame.
+/// Layout-specific key `(wrap_width_bits, pixels_per_point_bits)`.
+type GalleyKey = (u32, u32);
+
+/// Remembers the last highlighted text and laid-out galley so idle/scroll frames
+/// don't clone `LayoutJob` or re-run font layout every frame.
 #[derive(Default)]
 pub struct Cache {
     key: Option<CacheKey>,
     job: Option<LayoutJob>,
+    galley_key: Option<GalleyKey>,
+    /// Sentinel 1-glyph galley from `Fonts::layout_job`; its pointer changes the instant
+    /// `Fonts::begin_pass` clears/repacks the font atlas or evicts cached galleys.
+    atlas_sentinel: Option<std::sync::Arc<egui::Galley>>,
+    galley: Option<std::sync::Arc<egui::Galley>>,
 }
 
 impl Cache {
-    pub fn get(
+    pub fn is_same_text(&self, text: &str) -> bool {
+        self.key.as_ref().is_some_and(|(t, ..)| t == text)
+    }
+
+    /// Return a cached `Galley` when highlight inputs, wrap width, DPI, and font atlas
+    /// generation are all unchanged; rebuild only what actually changed.
+    #[allow(clippy::too_many_arguments)]
+    pub fn layout(
+        &mut self,
+        ui: &egui::Ui,
+        text: &str,
+        font_size: f32,
+        wrap_width: f32,
+        dark: bool,
+        matches: &[Range<usize>],
+        current: Option<&Range<usize>>,
+    ) -> std::sync::Arc<egui::Galley> {
+        let job_rebuilt = self.ensure_job(text, font_size, dark, matches, current);
+        let sentinel = ui.fonts_mut(|f| {
+            f.layout_job(LayoutJob::simple_singleline(
+                "a".to_owned(),
+                FontId::monospace(12.0),
+                Color32::WHITE,
+            ))
+        });
+        let same_atlas = self
+            .atlas_sentinel
+            .as_ref()
+            .is_some_and(|prev| std::sync::Arc::ptr_eq(prev, &sentinel));
+        let gkey = (wrap_width.to_bits(), ui.ctx().pixels_per_point().to_bits());
+        if !job_rebuilt
+            && same_atlas
+            && self.galley_key == Some(gkey)
+            && let Some(galley) = &self.galley
+        {
+            return std::sync::Arc::clone(galley);
+        }
+        let mut job = self.job.clone().unwrap_or_default();
+        job.wrap.max_width = wrap_width;
+        let galley = ui.fonts_mut(|f| f.layout_job(job));
+        self.galley_key = Some(gkey);
+        self.atlas_sentinel = Some(sentinel);
+        self.galley = Some(std::sync::Arc::clone(&galley));
+        galley
+    }
+
+    fn ensure_job(
         &mut self,
         text: &str,
         font_size: f32,
         dark: bool,
         matches: &[Range<usize>],
         current: Option<&Range<usize>>,
-    ) -> LayoutJob {
+    ) -> bool {
         let hit = self.key.as_ref().is_some_and(|(t, size, d, m, c)| {
             *size == font_size.to_bits() && *d == dark && t == text && m == matches && c.as_ref() == current
         });
@@ -377,8 +446,10 @@ impl Cache {
             let job = highlight(text, FontId::monospace(font_size), &Palette::new(dark), matches, current);
             self.key = Some((text.to_owned(), font_size.to_bits(), dark, matches.to_vec(), current.cloned()));
             self.job = Some(job);
+            self.galley = None;
+            return true;
         }
-        self.job.clone().unwrap_or_default()
+        false
     }
 }
 
@@ -427,5 +498,12 @@ mod tests {
             .map(|s| s.byte_range.start.0..s.byte_range.end.0)
             .collect();
         assert_eq!(bg, vec![0..4, 23..27]);
+    }
+
+    #[test]
+    fn apply_matches_ignores_inverted_ranges() {
+        let inverted = Range { start: 5, end: 2 };
+        let job = highlight("hello world", FontId::monospace(14.0), &Palette::new(false), &[inverted, 6..11], None);
+        assert!(covered(&job));
     }
 }

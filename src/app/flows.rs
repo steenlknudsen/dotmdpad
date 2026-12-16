@@ -190,17 +190,77 @@ fn outside_changes_during_unsaved_edits_are_never_overwritten() {
 }
 
 #[test]
-fn reload_from_disk_takes_the_other_version() {
-    let mut h = Harness::new("conflict-reload", false);
+fn reload_from_disk_takes_the_latest_version_and_discards_recovery_immediately() {
+    let dir = test_dir("conflict-reload");
+    let mut h = Harness::start(dir.clone(), settings(false), None);
     h.write("a.md", "v1");
     h.open("a.md");
     h.type_text(" mine");
     h.write("a.md", "theirs");
-    h.wait(1.2);
+    h.wait(3.0);
+    assert!(h.app.disk.doc.conflict.is_some());
+    h.write("a.md", "latest outside edit");
     let ctx = h.ctx.clone();
     h.app.resolve_conflict(&ctx, true);
-    assert_eq!(h.app.doc.text, "theirs");
+    assert_eq!(h.app.doc.text, "latest outside edit");
     assert!(!h.app.doc.is_dirty());
+    h.app.disk.crash();
+    h.keep_dir = true;
+    drop(h);
+
+    let h = Harness::start(dir, settings(false), Some("a.md"));
+    assert_eq!(h.texts(), ["latest outside edit"]);
+    assert!(!h.app.doc.is_dirty());
+}
+
+#[test]
+fn a_failed_conflict_reload_preserves_the_draft() {
+    let mut h = Harness::new("conflict-reload-failure", true);
+    h.write("a.md", "v1");
+    h.open("a.md");
+    h.type_text(" mine");
+    h.write("a.md", "theirs");
+    h.wait(3.0);
+    assert!(h.app.disk.doc.conflict.is_some());
+    std::fs::remove_file(h.path("a.md")).unwrap();
+
+    let ctx = h.ctx.clone();
+    h.app.resolve_conflict(&ctx, true);
+    assert_eq!(h.app.doc.text, "v1 mine");
+    assert!(h.app.doc.is_dirty());
+    assert!(h.app.disk.doc.conflict.is_some());
+    h.wait(3.0);
+    assert!(!h.path("a.md").exists());
+}
+
+#[test]
+fn escaping_a_file_conflict_does_not_authorize_autosave() {
+    let mut h = Harness::new("conflict-escape", true);
+    h.write("a.md", "original");
+    h.open("a.md");
+    h.type_text(" unsaved");
+    std::fs::rename(h.path("a.md"), h.path("moved.md")).unwrap();
+    h.write("a.md", "replacement");
+    h.wait(2.0);
+    assert!(h.app.has_modal_open());
+
+    h.step_with(0.1, vec![egui::Event::Key {
+        key: egui::Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    }]);
+    h.wait(3.0);
+    assert!(!h.app.has_modal_open());
+    assert_eq!(h.read("a.md"), "replacement");
+    assert_eq!(h.app.doc.text, "original unsaved");
+    assert!(h.app.doc.is_dirty());
+
+    let ctx = h.ctx.clone();
+    assert!(!h.app.save(&ctx));
+    assert!(h.app.has_modal_open(), "saving should reopen the unresolved conflict");
+    assert_eq!(h.read("a.md"), "replacement");
 }
 
 #[test]
@@ -217,6 +277,40 @@ fn a_deleted_file_is_not_brought_back_by_auto_save() {
     let ctx = h.ctx.clone();
     assert!(h.app.save(&ctx));
     assert_eq!(h.read("a.md"), "keep me!");
+}
+
+#[test]
+fn manual_save_checks_the_file_before_the_watcher_polls() {
+    let mut h = Harness::new("manual-save-conflict", false);
+    h.write("a.md", "original");
+    h.open("a.md");
+    h.type_text(" unsaved");
+    h.write("a.md", "outside edit");
+    assert!(h.app.disk.doc.conflict.is_none());
+
+    let ctx = h.ctx.clone();
+    assert!(!h.app.save(&ctx));
+    assert_eq!(h.read("a.md"), "outside edit");
+    assert!(h.app.disk.doc.conflict.is_some());
+
+    h.app.resolve_conflict(&ctx, false);
+    assert!(h.app.save(&ctx));
+    assert_eq!(h.read("a.md"), "original unsaved");
+}
+
+#[test]
+fn closed_note_link_update_skips_a_file_changed_since_it_was_read() {
+    let dir = test_dir("link-update-concurrent-edit");
+    let path = dir.join("a.md");
+    std::fs::write(&path, "[note](old.md)").unwrap();
+    let (original, identity) = disk::read_document_file(&path).unwrap();
+    std::fs::write(&path, "[note](newer.md)").unwrap();
+
+    let mut doc = Document::from_bytes("a.md".into(), Some(path.clone()), &original);
+    doc.text = "[note](new.md)".into();
+    let result = disk::write_file_if_unchanged(None, &path, &doc, &original, identity).unwrap();
+    assert!(!result);
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "[note](newer.md)");
 }
 
 // ---------------------------------------------------------------------------
@@ -691,6 +785,32 @@ fn new_rename_and_delete_from_the_sidebar() {
     let expected = ["plan.md", "readme.txt", "thoughts.md"];
     h.wait_for("the new scan", |app| app.folders.folder.as_ref().is_some_and(|f| f.files.iter().map(|p| f.relative(p)).eq(expected)));
     assert_eq!(h.folder_files(), expected);
+}
+
+#[test]
+fn case_only_rename_never_replaces_a_distinct_note() {
+    use std::io::Write as _;
+
+    let mut h = Harness::new("rename-case", false);
+    h.write("Note.md", "source");
+    let from = h.path("Note.md");
+    let to = h.path("note.md");
+    let ctx = h.ctx.clone();
+    match std::fs::OpenOptions::new().write(true).create_new(true).open(&to) {
+        Ok(mut other) => {
+            other.write_all(b"destination").unwrap();
+            drop(other);
+            assert!(h.app.apply_naming(&ctx, folder::NamingKind::Rename, &from, "note.md").is_err());
+            assert_eq!(h.read("Note.md"), "source");
+            assert_eq!(h.read("note.md"), "destination");
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            h.app.apply_naming(&ctx, folder::NamingKind::Rename, &from, "note.md").unwrap();
+            assert_eq!(h.read("note.md"), "source");
+            assert!(std::fs::read_dir(&h.dir).unwrap().any(|e| e.unwrap().file_name() == "note.md"));
+        }
+        Err(e) => panic!("could not create rename destination: {e}"),
+    }
 }
 
 #[test]
@@ -1231,8 +1351,13 @@ fn renaming_a_note_updates_the_links_to_it() {
     // readme.txt is open with unsaved changes: its link is fixed in the editor.
     h.open("notes/readme.txt");
     h.type_text("More.\n");
+    let end = h.app.doc.text.chars().count();
     let ctx = h.ctx.clone();
-    h.app.apply_naming(&ctx, folder::NamingKind::Rename, &h.path("notes/plan.md"), "roadmap").unwrap();
+    h.app.select_in_editor(&ctx, end..end, false);
+    h.app.apply_naming(&ctx, folder::NamingKind::Rename, &h.path("notes/plan.md"), "a").unwrap();
+    assert_eq!(h.app.doc.text, "Start with [the plan](a.md).\nMore.\n");
+    assert!(h.app.selection.end <= h.app.doc.text.chars().count());
+    h.app.apply_naming(&ctx, folder::NamingKind::Rename, &h.path("notes/a.md"), "roadmap").unwrap();
     assert_eq!(h.app.doc.text, "Start with [the plan](roadmap.md).\nMore.\n");
     // Renaming a folder fixes the links into it, in a note on disk.
     h.app.apply_naming(&ctx, folder::NamingKind::Rename, &h.path("notes/meetings"), "minutes").unwrap();
@@ -1316,6 +1441,241 @@ fn crash_recovery_with_autosave_keeps_disk_untouched_for_discard_and_does_not_re
     h.app.discard_recovered(&ctx);
     assert_eq!(h.tab_names(), ["a.md"]);
     assert_eq!(h.app.doc.text, "A");
+    assert!(!h.app.doc.is_dirty());
+}
+
+#[test]
+fn discarding_recovery_keeps_edits_made_after_restart() {
+    let dir = test_dir("discard-recovery-edits");
+    std::fs::write(dir.join("a.md"), "A").unwrap();
+    let mut h = Harness::start(dir.clone(), settings(false), None);
+    h.type_text("untitled draft");
+    h.open("a.md");
+    h.type_text(" recovered edit");
+    h.wait(3.0);
+    h.app.disk.crash();
+    h.keep_dir = true;
+    drop(h);
+
+    let mut h = Harness::start(dir, settings(false), None);
+    h.activate(0);
+    h.type_text(" and new edits");
+    let ctx = h.ctx.clone();
+    h.app.discard_recovered(&ctx);
+    assert_eq!(h.texts(), ["untitled draft and new edits", "A"]);
+    assert!(!h.app.doc.is_dirty(), "the unchanged recovered tab was reloaded");
+    h.activate(0);
+    assert!(h.app.doc.is_dirty());
+}
+
+#[test]
+fn recovery_preserves_two_drafts_for_the_same_file_across_restarts() {
+    let dir = test_dir("recovery-duplicate");
+    std::fs::write(dir.join("a.md"), "A").unwrap();
+    let mut first = Harness::start(dir.clone(), settings(false), Some("a.md"));
+    let mut second = Harness::start(dir.clone(), settings(false), Some("a.md"));
+    first.type_text(" first draft");
+    second.type_text(" second draft");
+    first.wait(3.0);
+    second.wait(3.0);
+    first.app.disk.crash();
+    second.app.disk.crash();
+    first.keep_dir = true;
+    second.keep_dir = true;
+    drop((first, second));
+
+    for restart in 0..2 {
+        let mut h = Harness::start(dir.clone(), settings(true), None);
+        let mut texts = h.texts();
+        texts.sort();
+        assert_eq!(texts, ["A first draft", "A second draft"]);
+        let note = h.path("a.md");
+        let linked = h.app.tab_docs().find(|d| d.path.as_deref() == Some(note.as_path())).unwrap();
+        let copy = h.app.tab_docs().find(|d| d.path.is_none()).unwrap();
+        assert!(linked.is_dirty() && copy.is_dirty());
+        assert_eq!(copy.name, "Recovered copy of a.md");
+        assert_eq!(h.read("a.md"), "A");
+        if restart == 0 {
+            h.app.disk.crash();
+            h.keep_dir = true;
+        }
+    }
+}
+
+#[test]
+fn renaming_a_recovered_note_keeps_autosave_paused_and_updates_the_snapshot() {
+    let dir = test_dir("rename-recovered-note");
+    std::fs::write(dir.join("a.md"), "A").unwrap();
+    let mut h = Harness::start(dir.clone(), settings(false), Some("a.md"));
+    h.type_text(" [self](a.md)");
+    h.wait(3.0);
+    h.app.disk.crash();
+    h.keep_dir = true;
+    drop(h);
+
+    let mut h = Harness::start(dir.clone(), settings(true), None);
+    let ctx = h.ctx.clone();
+    h.app.apply_naming(&ctx, folder::NamingKind::Rename, &h.path("a.md"), "b.md").unwrap();
+    h.wait(3.0);
+    assert_eq!(h.read("b.md"), "A");
+    assert_eq!(h.app.doc.text, "A [self](b.md)");
+    h.app.disk.crash();
+    h.keep_dir = true;
+    drop(h);
+
+    let mut h = Harness::start(dir, settings(true), None);
+    let moved = h.path("b.md");
+    assert_eq!(h.app.doc.path.as_deref(), Some(moved.as_path()));
+    assert_eq!(h.app.doc.text, "A [self](b.md)");
+    let ctx = h.ctx.clone();
+    h.app.discard_recovered(&ctx);
+    assert_eq!(h.app.doc.text, "A");
+    assert!(!h.app.doc.is_dirty());
+}
+
+#[test]
+fn an_empty_detached_recovery_draft_stays_unsaved() {
+    let dir = test_dir("recovery-empty-detached");
+    std::fs::write(dir.join("a.md"), "A").unwrap();
+    let mut recovery = crate::recovery::Recovery::start(dir.join("recovery")).unwrap();
+    let path = dir.join("a.md");
+    let identity = crate::recovery::file_identity(&std::fs::File::open(&path).unwrap()).unwrap();
+    for (key, text) in [(1, "first draft"), (2, "")] {
+        recovery.write(key, &crate::recovery::Snapshot {
+            path: Some(path.clone()), identity: Some(identity), name: "a.md".into(), crlf: false, text: text.into(),
+        }).unwrap();
+    }
+    recovery.crash();
+
+    for restart in 0..2 {
+        let mut h = Harness::start(dir.clone(), settings(true), None);
+        let draft = h.app.tab_docs().find(|d| d.path.is_none()).unwrap();
+        assert!(draft.text.is_empty() && draft.is_dirty());
+        assert_eq!(draft.name, "Recovered copy of a.md");
+        if restart == 0 {
+            h.wait(3.0);
+            h.app.disk.crash();
+            h.keep_dir = true;
+        } else {
+            let ctx = h.ctx.clone();
+            h.app.request(&ctx, Action::CloseTab);
+            assert!(matches!(h.app.pending, Some(Pending { action: Action::CloseTab, .. })));
+        }
+    }
+}
+
+#[test]
+fn interrupted_rename_does_not_attach_recovery_to_a_replacement_file() {
+    let dir = test_dir("recovery-interrupted-move");
+    std::fs::write(dir.join("a.md"), "A").unwrap();
+    let mut h = Harness::start(dir.clone(), settings(false), Some("a.md"));
+    h.type_text(" unsaved draft");
+    let moved = h.app.paths_for_move(&h.path("a.md"), &h.path("b.md"));
+    h.app.prepare_recovery_for_move(&moved).unwrap();
+    std::fs::rename(h.path("a.md"), h.path("b.md")).unwrap();
+    h.write("a.md", "Replacement");
+    h.app.disk.crash();
+    h.keep_dir = true;
+    drop(h);
+
+    let h = Harness::start(dir, settings(true), Some("a.md"));
+    let draft = h.app.tab_docs().find(|d| d.path.is_none()).unwrap();
+    assert_eq!(draft.text, "A unsaved draft");
+    assert!(draft.is_dirty());
+    assert_eq!(h.read("a.md"), "Replacement");
+    assert_eq!(h.read("b.md"), "A");
+}
+
+#[test]
+fn a_relative_open_follows_an_absolute_sidebar_rename() {
+    let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+    let from = dir.path().join("a.md");
+    let to = dir.path().join("b.md");
+    std::fs::write(&from, "A").unwrap();
+    let relative = from.strip_prefix(std::env::current_dir().unwrap()).unwrap();
+    let mut h = Harness::new("rename-relative-open", false);
+    let ctx = h.ctx.clone();
+    h.app.open_path(&ctx, relative.to_path_buf());
+    h.type_text(" unsaved");
+
+    h.app.apply_naming(&ctx, folder::NamingKind::Rename, &from, "b.md").unwrap();
+    assert_eq!(h.app.doc.path.as_deref(), Some(to.as_path()));
+    assert_eq!(h.app.doc.text, "A unsaved");
+    assert_eq!(std::fs::read_to_string(to).unwrap(), "A");
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_rename_tracks_a_tab_opened_with_different_path_casing() {
+    let mut h = Harness::new("rename-case-alias", false);
+    std::fs::create_dir(h.path("Notes")).unwrap();
+    h.write("Notes/Plan.md", "A");
+    let alias = h.path("NOTES/PLAN.md");
+    if !alias.exists() {
+        return; // This volume is case-sensitive.
+    }
+    let ctx = h.ctx.clone();
+    h.app.open_path(&ctx, alias);
+    h.type_text(" unsaved");
+    h.app.apply_naming(&ctx, folder::NamingKind::Rename, &h.path("Notes"), "Archive").unwrap();
+    let path = h.app.doc.path.as_ref().unwrap();
+    assert_eq!(path.parent(), Some(h.path("Archive").as_path()));
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "A");
+    assert_eq!(h.app.doc.text, "A unsaved");
+    let copies = std::fs::read_dir(h.path("recovery")).unwrap()
+        .flatten()
+        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "txt"))
+        .map(|entry| std::fs::read_to_string(entry.path()).unwrap())
+        .collect::<Vec<_>>();
+    assert!(copies.iter().any(|snapshot| snapshot.contains(&format!("path: {}", path.display()))));
+}
+
+#[test]
+fn recovery_does_not_attach_to_a_replacement_after_another_window_renames() {
+    let dir = test_dir("recovery-cross-window-rename");
+    std::fs::write(dir.join("a.md"), "A").unwrap();
+    let mut editor = Harness::start(dir.clone(), settings(false), Some("a.md"));
+    let mut other = Harness::start(dir.clone(), settings(false), None);
+    let ctx = other.ctx.clone();
+    other.app.apply_naming(&ctx, folder::NamingKind::Rename, &other.path("a.md"), "b.md").unwrap();
+    other.write("a.md", "A");
+    editor.type_text(" unsaved");
+    editor.wait(3.0);
+    editor.app.disk.crash();
+    editor.keep_dir = true;
+    other.keep_dir = true;
+    drop((editor, other));
+
+    let mut h = Harness::start(dir, settings(true), Some("a.md"));
+    let index = h.app.tab_docs().position(|doc| doc.path.is_none()).unwrap();
+    h.activate(index);
+    assert_eq!(h.app.doc.text, "A unsaved");
+    h.type_text(" after restart");
+    h.wait(3.0);
+    assert_eq!(h.read("a.md"), "A");
+    assert_eq!(h.read("b.md"), "A");
+}
+
+#[test]
+fn discarding_recovery_clears_the_snapshot_before_the_next_frame() {
+    let dir = test_dir("discard-recovery-crash");
+    std::fs::write(dir.join("a.md"), "A").unwrap();
+    let mut h = Harness::start(dir.clone(), settings(false), Some("a.md"));
+    h.type_text(" unsaved draft");
+    h.wait(3.0);
+    h.app.disk.crash();
+    h.keep_dir = true;
+    drop(h);
+
+    let mut h = Harness::start(dir.clone(), settings(false), None);
+    let ctx = h.ctx.clone();
+    h.app.discard_recovered(&ctx);
+    h.app.disk.crash();
+    h.keep_dir = true;
+    drop(h);
+
+    let h = Harness::start(dir, settings(false), Some("a.md"));
+    assert_eq!(h.texts(), ["A"]);
     assert!(!h.app.doc.is_dirty());
 }
 
@@ -1407,4 +1767,60 @@ fn ticking_tab_indented_task_checkbox_in_preview_does_not_panic() {
     }
     assert!(h.app.doc.text.contains("[x] tab task"), "checkbox toggled: {:?}", h.app.doc.text);
     assert_eq!(h.app.doc.text.matches("[r]: https://example.com").count(), 1, "defs not spliced into block");
+}
+
+#[test]
+fn find_replace_replaces_unfocused_match_and_editing_across_emoji_does_not_panic() {
+    let mut h = Harness::new("find-replace-emoji", false);
+    h.type_text("foo bar a😀foo");
+    let ctx = h.ctx.clone();
+    h.app.open_find(&ctx, true);
+    h.app.find.query = "foo".to_owned();
+    h.app.find.replacement = "baz".to_owned();
+    h.app.goto_match(&ctx, true);
+    // Render a frame while the find bar holds focus so TextEdit collapses its unfocused cursor.
+    h.step(0.05);
+    assert_eq!(h.app.find.current, Some(0));
+
+    h.app.replace_current(&ctx);
+    h.step(0.05);
+    assert_eq!(h.app.doc.text, "baz bar a😀foo");
+
+    // Inserting before an emoji and an open Find match via TextEdit must not panic on stale byte offsets.
+    h.app.select_in_editor(&ctx, 0..0, true);
+    h.step(0.05);
+    h.step_with(0.05, vec![egui::Event::Text("x".to_owned())]);
+    assert_eq!(h.app.doc.text, "xbaz bar a😀foo");
+}
+
+#[test]
+fn deleting_a_clean_open_file_writes_a_recovery_snapshot() {
+    let mut h = Harness::new("deleted-clean-recovery", true);
+    h.write("a.md", "keep me");
+    h.open("a.md");
+    std::fs::remove_file(h.path("a.md")).unwrap();
+    h.wait(1.2);
+    assert!(h.app.doc.is_dirty());
+    let rec_dir = h.dir.join("recovery");
+    let snapshots: Vec<_> = std::fs::read_dir(&rec_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("txt"))
+        .collect();
+    assert!(!snapshots.is_empty(), "expected recovery snapshot in {rec_dir:?}");
+}
+
+#[test]
+fn dirty_title_uses_unicode_bullet_and_virtualized_preview_keeps_all_blocks() {
+    let mut h = Harness::new("title-bullet-preview", false);
+    h.app.settings.view_mode = ViewMode::Preview;
+    let body = (0..40).map(|i| format!("## Section {i}\n\nParagraph {i} with enough text to fill height.\n")).collect::<Vec<_>>().join("\n");
+    h.type_text(&body);
+    assert!(h.app.last_title.starts_with('\u{25CF}'), "unexpected dirty title: {:?}", h.app.last_title);
+
+    // Second frame enters virtualized path (`can_virtualize == true`); all blocks must stay placed.
+    let count_first = h.app.sync.placed.len();
+    assert!(count_first >= 40);
+    h.step(0.05);
+    assert_eq!(h.app.sync.placed.len(), count_first);
 }

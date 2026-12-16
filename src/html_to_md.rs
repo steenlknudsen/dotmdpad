@@ -12,6 +12,7 @@ use scraper::{Html, Node};
 
 /// Marks a hard line break (`<br>`) until paragraphs are finished.
 const BREAK: &str = "\u{1}";
+const MAX_DEPTH: usize = 128;
 
 /// Convert pasted HTML to Markdown if that keeps something the plain text would lose
 /// (headings, emphasis, links, lists, tables…). `None` means: paste the plain text.
@@ -33,7 +34,7 @@ fn to_markdown(html: &str) -> String {
 
 fn convert(doc: &Html) -> String {
     let mut blocks = Vec::new();
-    collect_blocks(doc.tree.root(), Style::default(), &mut blocks);
+    collect_blocks(doc.tree.root(), Style::default(), 0, &mut blocks);
     tidy(&blocks.join("\n\n"))
 }
 
@@ -159,7 +160,10 @@ fn is_word_marker(el: &Element) -> bool {
     css(el, "mso-list").is_some_and(|v| v == "ignore")
 }
 
-fn inline_runs(node: NodeRef<'_, Node>, style: Style, runs: &mut Vec<Run>) {
+fn inline_runs(node: NodeRef<'_, Node>, style: Style, depth: usize, runs: &mut Vec<Run>) {
+    if depth > MAX_DEPTH {
+        return;
+    }
     let el = match node.value() {
         Node::Text(t) => {
             runs.push(text_run(&t.text, style));
@@ -184,35 +188,45 @@ fn inline_runs(node: NodeRef<'_, Node>, style: Style, runs: &mut Vec<Run>) {
             let href = el.attr("href").unwrap_or("").trim();
             let mut inner = Vec::new();
             for child in node.children() {
-                inline_runs(child, Style::default(), &mut inner);
+                inline_runs(child, Style::default(), depth + 1, &mut inner);
             }
             let text = render_runs(&inner).replace(BREAK, " ");
             let text = text.trim();
             if text.is_empty() {
                 return;
             }
-            let md = if text == href || text == escape_text(href) {
+            let md = if is_autolink_url(href) && (text == href || text == escape_text(href)) {
                 format!("<{href}>")
             } else {
                 format!("[{text}]({})", link_destination(href))
             };
             runs.push(markdown_run(md, style));
         }
-        "code" | "kbd" | "samp" | "tt" => code_run(node, style, runs),
-        _ if is_monospace(el) => code_run(node, style, runs),
+        "code" | "kbd" | "samp" | "tt" => code_run(node, style, depth, runs),
+        _ if is_monospace(el) => code_run(node, style, depth, runs),
         _ => {
             for child in node.children() {
-                inline_runs(child, style, runs);
+                inline_runs(child, style, depth + 1, runs);
             }
         }
     }
 }
 
-fn code_run(node: NodeRef<'_, Node>, style: Style, runs: &mut Vec<Run>) {
-    let text = raw_text(node).replace('\n', " ");
+fn code_run(node: NodeRef<'_, Node>, style: Style, depth: usize, runs: &mut Vec<Run>) {
+    let text = raw_text(node, depth).replace('\n', " ");
     if !text.trim().is_empty() {
         runs.push(markdown_run(code_span(&text), style));
     }
+}
+
+fn is_autolink_url(url: &str) -> bool {
+    if url.chars().any(|c| c.is_whitespace() || matches!(c, '<' | '>')) {
+        return false;
+    }
+    let Some((scheme, _)) = url.split_once(':') else { return false };
+    (2..=32).contains(&scheme.len())
+        && scheme.as_bytes()[0].is_ascii_alphabetic()
+        && scheme.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
 }
 
 fn is_link_target(href: &str) -> bool {
@@ -247,14 +261,17 @@ fn code_span(text: &str) -> String {
 }
 
 /// Text content as is (for code), with `<br>` and block ends as newlines.
-fn raw_text(node: NodeRef<'_, Node>) -> String {
+fn raw_text(node: NodeRef<'_, Node>, depth: usize) -> String {
+    if depth > MAX_DEPTH {
+        return String::new();
+    }
     let mut out = String::new();
     for child in node.children() {
         match child.value() {
             Node::Text(t) => out.push_str(&t.text.replace('\u{a0}', " ")),
             Node::Element(el) if el.name() == "br" => out.push('\n'),
             Node::Element(el) if !skipped(el) => {
-                out.push_str(&raw_text(child));
+                out.push_str(&raw_text(child, depth + 1));
                 if is_block(el.name()) && !out.ends_with('\n') {
                     out.push('\n');
                 }
@@ -406,7 +423,7 @@ fn word_list_item(node: NodeRef<'_, Node>, style: Style) -> Option<WordItem> {
     let marker: String = node
         .descendants()
         .find(|n| element(*n).is_some_and(is_word_marker))
-        .map(|n| raw_text(n).replace('\u{a0}', " ").trim().to_owned())
+        .map(|n| raw_text(n, 0).replace('\u{a0}', " ").trim().to_owned())
         .unwrap_or_default();
     let ordered = {
         let m = marker.trim_start_matches(['(', '[']).trim_end_matches(['.', ')', ']']);
@@ -414,7 +431,7 @@ fn word_list_item(node: NodeRef<'_, Node>, style: Style) -> Option<WordItem> {
     };
     let mut runs = Vec::new();
     for child in node.children() {
-        inline_runs(child, apply(style, el), &mut runs);
+        inline_runs(child, apply(style, el), 0, &mut runs);
     }
     Some(WordItem { level, ordered, text: paragraph(&runs) })
 }
@@ -445,7 +462,10 @@ fn flush_word_list(items: &mut Vec<WordItem>, out: &mut Vec<String>) {
 
 /// Walk the children of `node`, turning runs of inline content into paragraphs and block
 /// elements into their Markdown.
-fn collect_blocks(node: NodeRef<'_, Node>, style: Style, out: &mut Vec<String>) {
+fn collect_blocks(node: NodeRef<'_, Node>, style: Style, depth: usize, out: &mut Vec<String>) {
+    if depth > MAX_DEPTH {
+        return;
+    }
     let mut runs: Vec<Run> = Vec::new();
     let mut word_list: Vec<WordItem> = Vec::new();
     let flush_paragraph = |runs: &mut Vec<Run>, word_list: &mut Vec<WordItem>, out: &mut Vec<String>| {
@@ -469,9 +489,9 @@ fn collect_blocks(node: NodeRef<'_, Node>, style: Style, out: &mut Vec<String>) 
                 } else if is_block(el.name()) || has_block_descendant(child) {
                     flush_paragraph(&mut runs, &mut word_list, out);
                     flush_word_list(&mut word_list, out);
-                    block(child, el, apply(style, el), out);
+                    block(child, el, apply(style, el), depth + 1, out);
                 } else {
-                    inline_runs(child, style, &mut runs);
+                    inline_runs(child, style, depth + 1, &mut runs);
                 }
             }
             _ => {}
@@ -481,22 +501,25 @@ fn collect_blocks(node: NodeRef<'_, Node>, style: Style, out: &mut Vec<String>) 
     flush_word_list(&mut word_list, out);
 }
 
-fn block(node: NodeRef<'_, Node>, el: &Element, style: Style, out: &mut Vec<String>) {
+fn block(node: NodeRef<'_, Node>, el: &Element, style: Style, depth: usize, out: &mut Vec<String>) {
+    if depth > MAX_DEPTH {
+        return;
+    }
     let name = el.name();
     match name {
-        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => heading(node, name[1..].parse().unwrap_or(1), style, out),
-        "p" if el.classes().any(|c| c.eq_ignore_ascii_case("MsoTitle")) => heading(node, 1, style, out),
-        "pre" => out.push(code_block(node, el)),
+        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => heading(node, name[1..].parse().unwrap_or(1), style, depth, out),
+        "p" if el.classes().any(|c| c.eq_ignore_ascii_case("MsoTitle")) => heading(node, 1, style, depth, out),
+        "pre" => out.push(code_block(node, el, depth)),
         "ul" | "ol" | "menu" | "dir" => {
-            let list = list(node, el, style);
+            let list = list(node, el, style, depth);
             if !list.is_empty() {
                 out.push(list);
             }
         }
-        "li" => out.push(list_item(node, "- ", style)),
+        "li" => out.push(list_item(node, "- ", style, depth)),
         "blockquote" => {
             let mut inner = Vec::new();
-            collect_blocks(node, style, &mut inner);
+            collect_blocks(node, style, depth + 1, &mut inner);
             if !inner.is_empty() {
                 let quoted: Vec<String> = inner
                     .join("\n\n")
@@ -506,21 +529,21 @@ fn block(node: NodeRef<'_, Node>, el: &Element, style: Style, out: &mut Vec<Stri
                 out.push(quoted.join("\n"));
             }
         }
-        "table" => table(node, style, out),
+        "table" => table(node, style, depth, out),
         "hr" => out.push("---".to_owned()),
         "dt" => {
             let bold = Style { bold: true, ..style };
-            collect_blocks(node, bold, out);
+            collect_blocks(node, bold, depth + 1, out);
         }
-        _ => collect_blocks(node, style, out),
+        _ => collect_blocks(node, style, depth + 1, out),
     }
 }
 
-fn heading(node: NodeRef<'_, Node>, level: usize, style: Style, out: &mut Vec<String>) {
+fn heading(node: NodeRef<'_, Node>, level: usize, style: Style, depth: usize, out: &mut Vec<String>) {
     let mut runs = Vec::new();
     for child in node.children() {
         // Headings are bold anyway: don't add ** around them.
-        inline_runs(child, Style { bold: false, ..style }, &mut runs);
+        inline_runs(child, Style { bold: false, ..style }, depth + 1, &mut runs);
     }
     for run in &mut runs {
         run.style.bold = false;
@@ -532,8 +555,8 @@ fn heading(node: NodeRef<'_, Node>, level: usize, style: Style, out: &mut Vec<St
     }
 }
 
-fn code_block(node: NodeRef<'_, Node>, el: &Element) -> String {
-    let text = raw_text(node);
+fn code_block(node: NodeRef<'_, Node>, el: &Element, depth: usize) -> String {
+    let text = raw_text(node, depth);
     let text = text.strip_prefix('\n').unwrap_or(&text).trim_end_matches('\n');
     let language = std::iter::once(el)
         .chain(node.children().filter_map(element).filter(|c| c.name() == "code"))
@@ -547,7 +570,10 @@ fn code_block(node: NodeRef<'_, Node>, el: &Element) -> String {
     format!("{fence}{language}\n{text}\n{fence}")
 }
 
-fn list(node: NodeRef<'_, Node>, el: &Element, style: Style) -> String {
+fn list(node: NodeRef<'_, Node>, el: &Element, style: Style, depth: usize) -> String {
+    if depth > MAX_DEPTH {
+        return String::new();
+    }
     let ordered = el.name() == "ol";
     let mut number: u64 = el.attr("start").and_then(|s| s.trim().parse().ok()).unwrap_or(1);
     let mut items: Vec<String> = Vec::new();
@@ -556,12 +582,15 @@ fn list(node: NodeRef<'_, Node>, el: &Element, style: Style) -> String {
         match child_el.name() {
             "li" => {
                 let marker = if ordered { format!("{number}. ") } else { "- ".to_owned() };
-                number += 1;
-                items.push(list_item(child, &marker, apply(style, child_el)));
+                number = number.saturating_add(1);
+                items.push(list_item(child, &marker, apply(style, child_el), depth + 1));
             }
             // A list directly inside a list (Google Docs does this): nest it under the item before.
             "ul" | "ol" => {
-                let nested = list(child, child_el, style);
+                let nested = list(child, child_el, style, depth + 1);
+                if nested.is_empty() {
+                    continue;
+                }
                 match items.last_mut() {
                     Some(last) => {
                         let width = last.chars().take_while(|c| *c != ' ').count() + 1;
@@ -589,14 +618,14 @@ fn is_list_block(block: &str) -> bool {
     }
 }
 
-fn list_item(node: NodeRef<'_, Node>, marker: &str, style: Style) -> String {
+fn list_item(node: NodeRef<'_, Node>, marker: &str, style: Style, depth: usize) -> String {
     let task = node
         .descendants()
         .filter_map(element)
         .find(|el| el.name() == "input" && el.attr("type").is_some_and(|t| t.eq_ignore_ascii_case("checkbox")))
         .map(|el| el.attr("checked").is_some());
     let mut blocks = Vec::new();
-    collect_blocks(node, style, &mut blocks);
+    collect_blocks(node, style, depth + 1, &mut blocks);
     let mut body = String::new();
     for (i, b) in blocks.iter().enumerate() {
         if i > 0 {
@@ -623,12 +652,15 @@ fn list_item(node: NodeRef<'_, Node>, marker: &str, style: Style) -> String {
 /// A table row: its cells (each as Markdown blocks) and whether it is a header row.
 type Row = (Vec<Vec<String>>, bool);
 
-fn collect_rows(node: NodeRef<'_, Node>, style: Style, header: bool, rows: &mut Vec<Row>) {
+fn collect_rows(node: NodeRef<'_, Node>, style: Style, header: bool, depth: usize, rows: &mut Vec<Row>) {
+    if depth > MAX_DEPTH {
+        return;
+    }
     for child in node.children() {
         let Some(el) = element(child) else { continue };
         match el.name() {
-            "thead" => collect_rows(child, style, true, rows),
-            "tbody" | "tfoot" => collect_rows(child, style, header, rows),
+            "thead" => collect_rows(child, style, true, depth + 1, rows),
+            "tbody" | "tfoot" => collect_rows(child, style, header, depth + 1, rows),
             "tr" => {
                 let mut cells = Vec::new();
                 let mut all_th = true;
@@ -639,7 +671,7 @@ fn collect_rows(node: NodeRef<'_, Node>, style: Style, header: bool, rows: &mut 
                     }
                     all_th &= cell_el.name() == "th";
                     let mut blocks = Vec::new();
-                    collect_blocks(cell, apply(style, cell_el), &mut blocks);
+                    collect_blocks(cell, apply(style, cell_el), depth + 1, &mut blocks);
                     cells.push(blocks);
                 }
                 if !cells.is_empty() {
@@ -651,9 +683,9 @@ fn collect_rows(node: NodeRef<'_, Node>, style: Style, header: bool, rows: &mut 
     }
 }
 
-fn table(node: NodeRef<'_, Node>, style: Style, out: &mut Vec<String>) {
+fn table(node: NodeRef<'_, Node>, style: Style, depth: usize, out: &mut Vec<String>) {
     let mut rows = Vec::new();
-    collect_rows(node, style, false, &mut rows);
+    collect_rows(node, style, false, depth + 1, &mut rows);
     let columns = rows.iter().map(|(cells, _)| cells.len()).max().unwrap_or(0);
     if columns <= 1 {
         // A layout table (e-mails, old web pages): just its content.
@@ -832,5 +864,16 @@ mod tests {
             md(html),
             "## Install\n\nRun `cargo install`, then see the [guide](https://docs.example/guide):\n\n1. Download\n2. Unpack"
         );
+    }
+
+    #[test]
+    fn relative_links_and_extreme_ol_start_and_deep_nesting_are_safe() {
+        assert_eq!(md(r#"<a href="plan.md">plan.md</a>"#), "[plan.md](plan.md)");
+        assert_eq!(md(r#"<a href="c:foo">c:foo</a>"#), "[c:foo](c:foo)");
+        assert_eq!(md(r#"<a href="https://example.com/a b">https://example.com/a b</a>"#), "[https://example.com/a b](<https://example.com/a b>)");
+        assert_eq!(md("<ul><li>a<ul></ul></li></ul>"), "- a");
+        assert_eq!(md(r#"<ol start="18446744073709551615"><li>a</li><li>b</li></ol>"#), "18446744073709551615. a\n18446744073709551615. b");
+        let deep = format!("{}hi{}", "<div>".repeat(300), "</div>".repeat(300));
+        let _ = md(&deep);
     }
 }

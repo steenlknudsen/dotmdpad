@@ -1,8 +1,11 @@
 //! Native desktop implementation (Windows, Linux, macOS).
 
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 use super::{MARKDOWN_EXTENSIONS, sanitize_file_stem};
+
+const MAX_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
 
 fn markdown_dialog() -> rfd::FileDialog {
     rfd::FileDialog::new()
@@ -48,36 +51,57 @@ pub fn pick_save_export(stem: &str, format: &str, ext: &str, start_dir: Option<&
     Some(path)
 }
 
-pub fn read(path: &Path) -> Result<Vec<u8>, String> {
-    std::fs::read(path).map_err(|e| format!("Could not open {}: {e}", path.display()))
-}
-
 pub fn write(path: &Path, contents: impl AsRef<[u8]>) -> Result<(), String> {
     std::fs::write(path, contents).map_err(|e| format!("Could not save {}: {e}", path.display()))
 }
 
 /// Load an image referenced from a Markdown document (for embedding in exports).
-/// Relative paths are resolved against the document's folder; remote URLs are not fetched.
+/// Only relative paths that stay within the document's folder are read; remote URLs,
+/// `file:` URIs, absolute paths, UNC shares and parent traversals are rejected.
 pub fn read_image(document: Option<&Path>, url: &str) -> Option<Vec<u8>> {
-    if url.contains("://") && !url.starts_with("file://") || url.starts_with("data:") {
+    if url.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return None;
     }
-    let raw = url.strip_prefix("file://").unwrap_or(url);
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.starts_with(['/', '\\']) || is_windows_drive_path(trimmed) {
+        return None;
+    }
+    // Reject any URI with a scheme (`http:`, `https:`, `data:`, `file:`, `smb:`, etc.).
+    if trimmed.split(['/', '?', '#']).next().is_some_and(|head| head.contains(':')) {
+        return None;
+    }
+    let parent = document?.parent()?;
+    let dir = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
+    let doc_dir = std::fs::canonicalize(dir).ok()?;
+    let raw = trimmed.split(['#', '?']).next().unwrap_or_default();
     let candidates = [raw.to_owned(), super::percent_decode(raw)];
     for candidate in candidates {
-        // file:///C:/x on Windows -> C:/x
-        let candidate = if cfg!(windows) && candidate.starts_with('/') && candidate.get(2..3) == Some(":") {
-            candidate[1..].to_owned()
-        } else {
-            candidate
-        };
-        let path = Path::new(&candidate);
-        let full = if path.is_absolute() { path.to_path_buf() } else { document?.parent()?.join(path) };
-        if let Ok(bytes) = std::fs::read(&full) {
+        if candidate.is_empty()
+            || candidate.starts_with(['/', '\\'])
+            || is_windows_drive_path(&candidate)
+            || candidate.split(['/', '\\']).any(|seg| seg == "..")
+        {
+            continue;
+        }
+        let Ok(canonical) = std::fs::canonicalize(doc_dir.join(&candidate)) else { continue };
+        if !canonical.starts_with(&doc_dir) {
+            continue;
+        }
+        let Ok(file) = std::fs::File::open(&canonical) else { continue };
+        if !file.metadata().ok().is_some_and(|m| m.is_file()) {
+            continue;
+        }
+        let mut bytes = Vec::new();
+        if file.take(MAX_IMAGE_BYTES + 1).read_to_end(&mut bytes).is_ok() && bytes.len() as u64 <= MAX_IMAGE_BYTES {
             return Some(bytes);
         }
     }
     None
+}
+
+fn is_windows_drive_path(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
 }
 
 /// Write a print-ready HTML page to the temp folder and open it in the default browser,
@@ -135,4 +159,31 @@ pub fn base_url_for(path: Option<&Path>) -> Option<String> {
     let dir = path?.parent()?;
     let dir = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
     Some(super::dir_to_file_url(&dir.to_string_lossy()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_image_allows_relative_and_blocks_traversal_unc_and_schemes() {
+        let dir = std::env::temp_dir().join(format!("dotmdpad-read-img-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sub = dir.join("notes");
+        std::fs::create_dir_all(sub.join("images")).unwrap();
+        let doc = sub.join("note.md");
+        std::fs::write(&doc, "").unwrap();
+        std::fs::write(sub.join("images/my pic.png"), b"png").unwrap();
+        std::fs::write(dir.join("outside.png"), b"secret").unwrap();
+
+        assert_eq!(read_image(Some(&doc), "images/my%20pic.png").as_deref(), Some(b"png".as_slice()));
+        assert!(read_image(Some(&doc), "../outside.png").is_none());
+        assert!(read_image(Some(&doc), "%2e%2e/outside.png").is_none());
+        assert!(read_image(Some(&doc), "file:///etc/passwd").is_none());
+        assert!(read_image(Some(&doc), "//attacker.example/share/x.png").is_none());
+        assert!(read_image(Some(&doc), r"\\attacker.example\share\x.png").is_none());
+        assert!(read_image(Some(&doc), "C:/Windows/win.ini").is_none());
+        assert!(read_image(Some(&doc), "DATA:image/png;base64,AA==").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
