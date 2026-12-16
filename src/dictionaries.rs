@@ -2,6 +2,8 @@
 //! installed from a file (a LibreOffice dictionary extension `.oxt`, or Hunspell `.aff` and
 //! `.dic` files). They are kept, converted to UTF-8, in the data folder (`dictionaries/`).
 
+use std::fs::{File, OpenOptions};
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
 use spellbook::{Dictionary, ParseDictionaryErrorSource};
@@ -194,13 +196,16 @@ impl Store {
     /// The installed dictionary `code` (UTF-8 `.aff` and `.dic` text).
     pub fn read(&self, code: &str) -> Option<(String, String)> {
         let (aff, dic) = self.files(code).ok()?;
+        if !aff.is_file() || !dic.is_file() {
+            return None;
+        }
+        let _lock = lock_pair(&aff, File::lock_shared).ok()?;
         Some((std::fs::read_to_string(aff).ok()?, std::fs::read_to_string(dic).ok()?))
     }
 
-    pub fn remove(&self, code: &str) -> std::io::Result<()> {
-        let (aff, dic) = self
-            .files(code)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    pub fn remove(&self, code: &str) -> io::Result<()> {
+        let (aff, dic) = self.files(code).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        let _lock = lock_pair(&aff, File::lock)?;
         std::fs::remove_file(aff)?;
         std::fs::remove_file(dic)
     }
@@ -210,9 +215,14 @@ impl Store {
         let (aff_path, dic_path) = self.files(code)?;
         let (aff, dic) = prepare(aff, dic)?;
         std::fs::create_dir_all(&self.dir).map_err(|e| format!("Could not create {}: {e}", self.dir.display()))?;
-        // Write the .dic last: a dictionary only counts as installed when both files are there.
-        write_atomic(&aff_path, &aff)?;
-        write_atomic(&dic_path, &dic)
+        let aff = stage_write(&self.dir, &aff_path, &aff)?;
+        let dic = stage_write(&self.dir, &dic_path, &dic)?;
+        let _lock = lock_pair(&aff_path, File::lock).map_err(|e| format!("Could not lock dictionary {code}: {e}"))?;
+        // Publish the .dic last: an initial install is only listed once both files are there.
+        for (temp, path) in [(aff, aff_path), (dic, dic_path)] {
+            temp.persist(&path).map_err(|e| format!("Could not save {}: {}", file_name(&path), e.error))?;
+        }
+        Ok(())
     }
 
     /// Download `entry` from LibreOffice's collection and install it.
@@ -340,11 +350,18 @@ fn file_name(path: &Path) -> String {
     path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned())
 }
 
-fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, text)
-        .and_then(|()| std::fs::rename(&tmp, path))
-        .map_err(|e| format!("Could not save {}: {e}", file_name(path)))
+fn lock_pair(aff_path: &Path, lock: fn(&File) -> io::Result<()>) -> io::Result<File> {
+    // Keep this file: unlinking it could let two processes lock different files for the same pair.
+    let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(aff_path.with_extension("lock"))?;
+    lock(&file)?;
+    Ok(file)
+}
+
+fn stage_write(dir: &Path, path: &Path, text: &str) -> Result<tempfile::NamedTempFile, String> {
+    let error = |e| format!("Could not stage {}: {e}", file_name(path));
+    let mut file = tempfile::NamedTempFile::new_in(dir).map_err(error)?;
+    file.write_all(text.as_bytes()).map_err(error)?;
+    Ok(file)
 }
 
 /// Turn dictionary files into checked UTF-8 text: decode them using the encoding the `.aff`
@@ -520,6 +537,47 @@ mod tests {
         assert_eq!(dic, "1\nhund/S");
         store.remove("de_DE_frami").unwrap();
         assert_eq!(store.installed(), ["xx_TEST"]);
+    }
+
+    #[test]
+    fn installing_a_dictionary_does_not_touch_the_old_shared_temp_name() {
+        let dir = temp_dir("unique-temp");
+        let store = Store::new(dir.0.clone());
+        let old_temp = dir.0.join("test.tmp");
+        std::fs::write(&old_temp, "untouched").unwrap();
+
+        store.install("test", AFF.as_bytes(), b"1\nword\n").unwrap();
+        assert_eq!(std::fs::read_to_string(old_temp).unwrap(), "untouched");
+        assert_eq!(store.read("test").unwrap(), (AFF.to_owned(), "1\nword".to_owned()));
+        assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 4);
+    }
+
+    #[test]
+    fn installing_waits_for_the_same_dictionary_pair() {
+        use std::sync::mpsc::{RecvTimeoutError, channel};
+        use std::time::Duration;
+
+        let dir = temp_dir("pair-lock");
+        let store = Store::new(dir.0.clone());
+        store.install("test", AFF.as_bytes(), b"1\nbefore\n").unwrap();
+        let (aff, dic) = store.files("test").unwrap();
+        std::thread::scope(|scope| {
+            let lock = lock_pair(&aff, File::lock).unwrap();
+            let (started_tx, started_rx) = channel();
+            let (done_tx, done_rx) = channel();
+            let other_store = Store::new(dir.0.clone());
+            scope.spawn(move || {
+                started_tx.send(()).unwrap();
+                let _ = done_tx.send(other_store.install("test", b"SET UTF-8\nTRY abc\n", b"1\nafter\n"));
+            });
+            started_rx.recv().unwrap();
+            assert!(matches!(done_rx.recv_timeout(Duration::from_millis(100)), Err(RecvTimeoutError::Timeout)));
+            assert_eq!(std::fs::read_to_string(&aff).unwrap(), AFF);
+            assert_eq!(std::fs::read_to_string(&dic).unwrap(), "1\nbefore");
+            drop(lock);
+            done_rx.recv().unwrap().unwrap();
+        });
+        assert_eq!(store.read("test").unwrap(), ("SET UTF-8\nTRY abc\n".to_owned(), "1\nafter".to_owned()));
     }
 
     #[test]
