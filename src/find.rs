@@ -45,10 +45,20 @@ pub fn replace_range(text: &mut String, range: Range<usize>, replacement: &str) 
 /// Replace every occurrence; returns the number of replacements made.
 pub fn replace_all(text: &mut String, query: &str, replacement: &str, case_sensitive: bool) -> usize {
     let matches = find_all(text, query, case_sensitive);
-    // Replace from the back so earlier ranges stay valid.
-    for range in matches.iter().rev() {
-        replace_range(text, range.clone(), replacement);
+    if matches.is_empty() {
+        return 0;
     }
+    let mut output = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    let mut consumed = 0;
+    for range in &matches {
+        output.extend(chars.by_ref().take(range.start - consumed));
+        output.push_str(replacement);
+        for _ in chars.by_ref().take(range.len()) {}
+        consumed = range.end;
+    }
+    output.extend(chars);
+    *text = output;
     matches.len()
 }
 
